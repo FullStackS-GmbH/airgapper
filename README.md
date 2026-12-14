@@ -255,7 +255,10 @@ Only `linux/amd64` is copied from multi-platform images unless `platforms` says 
 
 ### Helm Resources
 
-Sync Helm charts between OCI registries and legacy HTTP chart repositories.
+Sync Helm charts from OCI registries and HTTP chart repositories to an OCI
+registry. A chart repository index can list HTTP archives or OCI references,
+including digest-pinned references. When an OCI reference points to a different
+host, configure credentials for that registry host if it requires login.
 
 ```yaml
 resources:

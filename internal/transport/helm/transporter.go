@@ -139,37 +139,11 @@ func (t *Transporter) syncVersion(ctx context.Context, resource *domain.Resource
 
 	// Pull chart from source.
 	logger.Info("pulling chart from source")
-	var chartData []byte
-	if IsOCIRegistry(resource.Source.Registry) {
-		// Source and destination use separate clients because Helm's Login
-		// installs a host-scoped credential callback on the client.
-		sourceClient, err := newRegistryClient(ctx, resource.Source, domain.Endpoint{})
-		if err != nil {
-			return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("create source registry client: %w", err)},
-				[]domain.OperationRecord{op(domain.OpFail, "create source registry client: "+err.Error())}
-		}
-		if srcCred != nil {
-			srcHost := extractHost(resource.Source.Registry)
-			if loginErr := sourceClient.Login(srcHost, registry.LoginOptBasicAuth(srcCred.Username, srcCred.Password)); loginErr != nil {
-				return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("login to source %q: %w", srcHost, loginErr)},
-					[]domain.OperationRecord{op(domain.OpFail, "login to source: "+loginErr.Error())}
-			}
-		}
-		pullResult, err := sourceClient.Pull(srcRef)
-		if err != nil {
-			logger.Error("failed to pull chart", "error", err)
-			return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("pull chart: %w", err)},
-				[]domain.OperationRecord{op(domain.OpFail, "pull chart: "+err.Error())}
-		}
-		chartData = pullResult.Chart.Data
-	} else {
-		var err error
-		chartData, srcRef, err = t.pullLegacyChart(ctx, resource.Source, version, srcCred)
-		if err != nil {
-			logger.Error("failed to pull chart", "error", err)
-			return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("pull chart: %w", err)},
-				[]domain.OperationRecord{op(domain.OpFail, "pull chart: "+err.Error())}
-		}
+	chartData, srcRef, err := t.pullSourceChart(ctx, resource.Source, version, srcCred, opts.Credentials)
+	if err != nil {
+		logger.Error("failed to pull chart", "error", err)
+		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("pull chart: %w", err)},
+			[]domain.OperationRecord{op(domain.OpFail, "pull chart: "+err.Error())}
 	}
 
 	chartData, targetChart, err := prepareChartArchive(chartData, resource.DestinationChart)
@@ -223,29 +197,43 @@ func (t *Transporter) PullChartBytes(ctx context.Context, resource domain.Resour
 		return nil, fmt.Errorf("resolve source credentials: %w", err)
 	}
 
-	if !IsOCIRegistry(resource.Source.Registry) {
-		data, _, err := t.pullLegacyChart(ctx, resource.Source, version, srcCred)
-		return data, err
+	data, _, err := t.pullSourceChart(ctx, resource.Source, version, srcCred, credStore)
+	return data, err
+}
+
+func (t *Transporter) pullSourceChart(ctx context.Context, source domain.Endpoint, version string, cred *domain.Credential, store domain.CredentialStore) ([]byte, string, error) {
+	if !IsOCIRegistry(source.Registry) {
+		return t.pullLegacyChart(ctx, source, version, cred, store)
 	}
 
-	client, err := newRegistryClient(ctx, resource.Source, domain.Endpoint{})
+	ref := chartRef(source, version)
+	data, err := pullOCIChart(ctx, source, ref, cred)
+	return data, ref, err
+}
+
+func pullOCIChart(ctx context.Context, source domain.Endpoint, ref string, cred *domain.Credential) ([]byte, error) {
+	// Source and destination use separate clients because Helm's Login
+	// installs a host-scoped credential callback on the client.
+	client, err := newRegistryClient(ctx, source, domain.Endpoint{})
 	if err != nil {
 		return nil, fmt.Errorf("create registry client: %w", err)
 	}
 
-	if srcCred != nil {
-		srcHost := extractHost(resource.Source.Registry)
-		if loginErr := client.Login(srcHost, registry.LoginOptBasicAuth(srcCred.Username, srcCred.Password)); loginErr != nil {
-			return nil, fmt.Errorf("login to source %q: %w", srcHost, loginErr)
+	if cred != nil {
+		host, err := registry.GetRegistryHost(ref)
+		if err != nil {
+			return nil, fmt.Errorf("resolve OCI chart registry: %w", err)
+		}
+		if err := client.Login(host, registry.LoginOptBasicAuth(cred.Username, cred.Password)); err != nil {
+			return nil, fmt.Errorf("login to source %q: %w", host, err)
 		}
 	}
 
-	srcRef := chartRef(resource.Source, version)
-	pullResult, err := client.Pull(srcRef)
+	result, err := client.Pull(ref)
 	if err != nil {
-		return nil, fmt.Errorf("pull chart: %w", err)
+		return nil, fmt.Errorf("pull OCI chart: %w", err)
 	}
-	return pullResult.Chart.Data, nil
+	return result.Chart.Data, nil
 }
 
 // Exists checks whether a specific chart version exists at the given endpoint.

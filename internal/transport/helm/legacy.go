@@ -12,8 +12,11 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"helm.sh/helm/v4/pkg/registry"
+	orasregistry "oras.land/oras-go/v2/registry"
 
 	"github.com/fullstacks-gmbh/airgapper/internal/domain"
+	transportregistry "github.com/fullstacks-gmbh/airgapper/internal/transport/registry"
 )
 
 const (
@@ -96,7 +99,7 @@ func (t *Transporter) legacyChartExists(ctx context.Context, endpoint domain.End
 	return false, nil
 }
 
-func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpoint, version string, creds *domain.Credential) ([]byte, string, error) {
+func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpoint, version string, creds *domain.Credential, store domain.CredentialStore) ([]byte, string, error) {
 	entries, err := t.legacyChartVersions(ctx, endpoint, creds)
 	if err != nil {
 		return nil, "", err
@@ -121,6 +124,11 @@ func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpo
 		return nil, "", fmt.Errorf("chart %q version %q: %w", endpoint.Repository, version, domain.ErrNotFound)
 	}
 
+	if registry.IsOCI(chartURL) {
+		data, err := pullIndexedOCIChart(ctx, endpoint, chartURL, creds, store)
+		return data, chartURL, err
+	}
+
 	// index.yaml may point at any host; the repository credentials belong to the
 	// repository host only.
 	chartCreds := creds
@@ -137,6 +145,41 @@ func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpo
 	}
 
 	return data, chartURL, nil
+}
+
+func pullIndexedOCIChart(ctx context.Context, index domain.Endpoint, chartURL string, indexCred *domain.Credential, store domain.CredentialStore) ([]byte, error) {
+	ref := chartURL
+	if strings.Contains(ref, "@") {
+		// Helm's registry client prefers the tag when both are supplied.
+		// Pull by digest to preserve the immutable reference from the index.
+		parsed, err := orasregistry.ParseReference(strings.TrimPrefix(chartURL, "oci://"))
+		if err != nil {
+			return nil, fmt.Errorf("parse indexed OCI chart digest: %w", err)
+		}
+		ref = fmt.Sprintf("oci://%s/%s@%s", parsed.Registry, parsed.Repository, parsed.Reference)
+	}
+
+	host, err := registry.GetRegistryHost(ref)
+	if err != nil {
+		return nil, fmt.Errorf("resolve indexed OCI chart registry: %w", err)
+	}
+	source := domain.Endpoint{Registry: "oci://" + host}
+	origin := "https://" + host
+	if needsPlainHTTP(source.Registry) {
+		origin = "http://" + host
+	}
+	if sameHost(legacyRepoBaseURL(index.Registry), origin) {
+		source.Insecure = index.Insecure
+		source.CACertPath = index.CACertPath
+		return pullOCIChart(ctx, source, ref, indexCred)
+	}
+
+	// A referenced registry has its own credentials and TLS trust settings.
+	cred, err := transportregistry.ResolveCredentials("", host, domain.CredentialTypeHelm, store)
+	if err != nil {
+		return nil, err
+	}
+	return pullOCIChart(ctx, source, ref, cred)
 }
 
 func (t *Transporter) legacyChartVersions(ctx context.Context, endpoint domain.Endpoint, creds *domain.Credential) ([]legacyChartVersion, error) {

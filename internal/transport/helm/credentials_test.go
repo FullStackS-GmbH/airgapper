@@ -41,11 +41,11 @@ func TestPullLegacyChartSendsCredentialsOnlyToRepositoryHost(t *testing.T) {
 	tr := New(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	creds := &domain.Credential{Username: "alice", Password: "s3cret"}
 
-	_, _, err := tr.pullLegacyChart(context.Background(), domain.Endpoint{Registry: repo.URL, Repository: "abs"}, "1.0.0", creds)
+	_, _, err := tr.pullLegacyChart(context.Background(), domain.Endpoint{Registry: repo.URL, Repository: "abs"}, "1.0.0", creds, nil)
 	require.NoError(t, err)
 	assert.Empty(t, otherAuth.Load(), "credentials must not follow a chart URL to another host")
 
-	_, _, err = tr.pullLegacyChart(context.Background(), domain.Endpoint{Registry: repo.URL, Repository: "rel"}, "1.0.0", creds)
+	_, _, err = tr.pullLegacyChart(context.Background(), domain.Endpoint{Registry: repo.URL, Repository: "rel"}, "1.0.0", creds, nil)
 	require.NoError(t, err)
 	assert.NotEmpty(t, repoChartAuth.Load(), "credentials still apply to the repository's own host")
 }
