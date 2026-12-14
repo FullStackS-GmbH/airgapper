@@ -5,22 +5,124 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	helmloader "helm.sh/helm/v4/pkg/chart/v2/loader"
+	"helm.sh/helm/v4/pkg/registry"
 
+	"github.com/fullstacks-gmbh/airgapper/internal/credentials"
 	"github.com/fullstacks-gmbh/airgapper/internal/domain"
 	"github.com/fullstacks-gmbh/airgapper/internal/transport/retry"
 )
+
+func TestPullChartFromIndexWithOCIURLs(t *testing.T) {
+	t.Parallel()
+	const version = "1.2.3+build"
+
+	archive := testChartArchive(t, "demo", version)
+	config := []byte(`{"name":"demo","version":"1.2.3+build"}`)
+	configDescriptor := ocispec.Descriptor{MediaType: registry.ConfigMediaType, Digest: digest.FromBytes(config), Size: int64(len(config))}
+	chartDescriptor := ocispec.Descriptor{MediaType: registry.ChartLayerMediaType, Digest: digest.FromBytes(archive), Size: int64(len(archive))}
+	manifest, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDescriptor,
+		Layers:    []ocispec.Descriptor{chartDescriptor},
+	})
+	require.NoError(t, err)
+	manifestDigest := digest.FromBytes(manifest)
+
+	for _, tc := range []struct {
+		name      string
+		suffix    string
+		selector  string
+		wantError bool
+	}{
+		{name: "tag", suffix: ":" + version, selector: "1.2.3_build"},
+		{name: "tag plus digest", suffix: ":1.2.3_build@" + manifestDigest.String(), selector: manifestDigest.String()},
+		{name: "digest only", suffix: "@" + manifestDigest.String(), selector: manifestDigest.String()},
+		{name: "missing digest", suffix: ":1.2.3_build@" + digest.FromString("missing").String(), wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var manifestRequests atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user, password, ok := r.BasicAuth()
+				if !ok {
+					w.Header().Set("WWW-Authenticate", `Basic realm="charts"`)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				assert.Equal(t, "registry-user", user)
+				assert.Equal(t, "registry-password", password)
+				switch r.URL.Path {
+				case "/v2/":
+					w.WriteHeader(http.StatusOK)
+				case "/v2/catalog/demo/manifests/" + tc.selector:
+					manifestRequests.Add(1)
+					w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
+					w.Header().Set("Docker-Content-Digest", manifestDigest.String())
+					w.Header().Set("Content-Length", fmt.Sprint(len(manifest)))
+					_, err := w.Write(manifest)
+					assert.NoError(t, err)
+				case "/v2/catalog/demo/blobs/" + configDescriptor.Digest.String():
+					_, err := w.Write(config)
+					assert.NoError(t, err)
+				case "/v2/catalog/demo/blobs/" + chartDescriptor.Digest.String():
+					_, err := w.Write(archive)
+					assert.NoError(t, err)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(target.Close)
+			host := strings.TrimPrefix(target.URL, "http://")
+			chartURL := "oci://" + host + "/catalog/demo" + tc.suffix
+			index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/index.yaml", r.URL.Path)
+				user, password, _ := r.BasicAuth()
+				assert.Equal(t, "index-user", user)
+				assert.Equal(t, "index-password", password)
+				_, err := fmt.Fprintf(w, "entries:\n  demo:\n  - version: %s\n    urls: [%q]\n", version, chartURL)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(index.Close)
+			store := credentials.NewFileStore([]domain.Credential{
+				{Name: "index", Type: domain.CredentialTypeHelm, Username: "index-user", Password: "index-password"},
+				{Name: host, Type: domain.CredentialTypeHelm, Username: "registry-user", Password: "registry-password"},
+			})
+			resource := domain.Resource{
+				Source:               domain.Endpoint{Registry: index.URL, Repository: "demo"},
+				SourceCredentialsRef: "index",
+			}
+
+			got, err := New(discardTestLogger()).PullChartBytes(context.Background(), resource, version, store)
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Zero(t, manifestRequests.Load())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, archive, got)
+			assert.Positive(t, manifestRequests.Load())
+		})
+	}
+}
 
 func TestLegacyListVersionsAndExists(t *testing.T) {
 	t.Parallel()
@@ -84,7 +186,7 @@ entries:
 	transporter := New(discardTestLogger())
 	endpoint := domain.Endpoint{Registry: srv.URL, Repository: "neuvector-crd"}
 
-	got, sourceURL, err := transporter.pullLegacyChart(context.Background(), endpoint, "108.0.1+up2.8.10", nil)
+	got, sourceURL, err := transporter.pullLegacyChart(context.Background(), endpoint, "108.0.1+up2.8.10", nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, srv.URL+"/charts/neuvector-crd-108.0.1+up2.8.10.tgz", sourceURL)
 	assert.Equal(t, archive, got)
