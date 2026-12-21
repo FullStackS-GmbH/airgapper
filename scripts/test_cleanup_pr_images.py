@@ -7,7 +7,7 @@ import hashlib
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from cleanup_pr_images import cleanup, deletion_order, pr_tag
+from cleanup_pr_images import cleanup, deletion_order, pr_numbers, pr_tag
 
 
 def digest(name):
@@ -68,6 +68,15 @@ class CleanupTests(unittest.TestCase):
             self.assertTrue(pr_tag(tag, 48), tag)
         for tag in ["pr-4", "pr-480", "pr-480-" + sha, "pr-48-release", "v1.8.0", "latest"]:
             self.assertFalse(pr_tag(tag, 48), tag)
+
+    def test_pr_numbers_discovered_from_tags_only(self):
+        sha = "a" * 40
+        versions = [
+            version(1, "a", "pr-48", "pr-48-" + sha), version(2, "b", "pr-7-" + sha + "-run-1-1"),
+            version(3, "c", "pr-480"), version(4, "d", "pr-9-release", "pr-0", "v1.8.0", "latest"),
+            version(5, "e"),
+        ]
+        self.assertEqual(pr_numbers(versions), [7, 48, 480])
 
     def test_all_historical_builds_and_unshared_children_deleted(self):
         versions = [

@@ -16,18 +16,17 @@ jobs:
       contents: read
       pull-requests: read
       packages: write
-    # Share the lock with PR publishing, so cleanup waits for an active push.
+    # One sweep at a time; the script re-checks each PR is closed before deleting.
     concurrency:
-      group: pr-images-${{ github.event.pull_request.number }}
+      group: cleanup-pr-images
       cancel-in-progress: false
     steps:
-      # pull_request_target runs trusted base-branch code, never the PR head.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.3.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Delete this PR's image versions and unshared manifests
+      - name: Delete closed PRs' image versions and unshared manifests
         run: python3 scripts/cleanup_pr_images.py
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

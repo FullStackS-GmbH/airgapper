@@ -1,4 +1,4 @@
-"""Delete GHCR versions belonging exclusively to a closed PR.
+"""Delete GHCR versions belonging exclusively to closed PRs.
 
 Only package versions are deleted; blob garbage collection belongs to GHCR.
 All manifest references are inspected before any deletion, so untagged platform
@@ -70,6 +70,37 @@ def pr_tag(tag, number):
     return tag == f"pr-{number}" or re.fullmatch(rf"pr-{number}-[0-9a-f]{{40}}(?:-run-[0-9]+-[0-9]+)?", tag) is not None
 
 
+def pr_numbers(versions):
+    numbers = set()
+    for tag in (t for v in versions for t in tags(v)):
+        match = re.match(r"pr-([1-9][0-9]*)", tag)
+        if match and pr_tag(tag, int(match.group(1))):
+            numbers.add(int(match.group(1)))
+    return sorted(numbers)
+
+
+def package_base(repository, owner_type):
+    owner, package = repository.lower().split("/", 1)
+    owner_path = "orgs" if owner_type == "Organization" else "users"
+    return f"https://api.github.com/{owner_path}/{owner}/packages/container/{urllib.parse.quote(package, safe='')}/versions"
+
+
+def list_versions(api, base):
+    """Return all package versions, or None if the package does not exist."""
+    versions = []
+    page = 1
+    while True:
+        batch = api.request(f"{base}?per_page=100&page={page}", missing_ok=True)
+        if batch is None:
+            if page != 1:
+                raise RuntimeError("Package disappeared during pagination; refusing deletion")
+            return None
+        versions.extend(batch)
+        if len(batch) < 100:
+            return versions
+        page += 1
+
+
 def closure(roots, graph):
     found = set()
     pending = list(roots)
@@ -108,27 +139,16 @@ def deletion_order(versions, graph, number):
 
 
 def cleanup(api, repository, owner_type, number):
-    owner, package = repository.lower().split("/", 1)
-    owner_path = "orgs" if owner_type == "Organization" else "users"
-    base = f"https://api.github.com/{owner_path}/{owner}/packages/container/{urllib.parse.quote(package, safe='')}/versions"
-    # Re-check state after acquiring the workflow's shared publishing lock.
+    base = package_base(repository, owner_type)
+    # Re-check state right before listing, so open or reopened PRs are skipped.
     pr = api.request(f"https://api.github.com/repos/{repository}/pulls/{number}")
     if pr["state"] != "closed":
         print(f"PR #{number} is open; skipping cleanup")
         return
-    versions = []
-    page = 1
-    while True:
-        batch = api.request(f"{base}?per_page=100&page={page}", missing_ok=True)
-        if batch is None:
-            if page != 1:
-                raise RuntimeError("Package disappeared during pagination; refusing deletion")
-            print("No package found; nothing to delete")
-            return
-        versions.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
+    versions = list_versions(api, base)
+    if versions is None:
+        print("No package found; nothing to delete")
+        return
     if not any(pr_tag(t, number) for v in versions for t in tags(v)):
         print(f"No image versions tagged for PR #{number}")
         return
@@ -176,19 +196,17 @@ def cleanup(api, repository, owner_type, number):
 
 
 def main():
-    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
-        event = json.load(stream)
-    if event.get("action") != "closed" or event.get("pull_request", {}).get("state") != "closed":
-        raise RuntimeError("This script only handles closed pull requests")
-    number = event["number"]
-    if not isinstance(number, int) or number < 1:
-        raise RuntimeError("Invalid PR number")
-    cleanup(
-        API(os.environ["GH_TOKEN"], os.environ["GITHUB_ACTOR"]),
-        os.environ["GITHUB_REPOSITORY"],
-        event["repository"]["owner"]["type"],
-        number,
-    )
+    api = API(os.environ["GH_TOKEN"], os.environ["GITHUB_ACTOR"])
+    repository = os.environ["GITHUB_REPOSITORY"]
+    owner_type = api.request(f"https://api.github.com/repos/{repository}")["owner"]["type"]
+    versions = list_versions(api, package_base(repository, owner_type))
+    if versions is None:
+        print("No package found; nothing to delete")
+        return
+    numbers = pr_numbers(versions)
+    print(f"Found images for PRs: {numbers or 'none'}")
+    for number in numbers:
+        cleanup(api, repository, owner_type, number)
 
 
 if __name__ == "__main__":
