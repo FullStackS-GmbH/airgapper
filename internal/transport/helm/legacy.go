@@ -68,6 +68,9 @@ type legacyIndex struct {
 type legacyChartVersion struct {
 	Version string   `yaml:"version"`
 	URLs    []string `yaml:"urls"`
+	// Digest is the SHA-256 of the chart archive, in hex, when the index
+	// publishes one. It is verified after download.
+	Digest string `yaml:"digest"`
 }
 
 func (t *Transporter) listLegacyVersions(ctx context.Context, endpoint domain.Endpoint, creds *domain.Credential) ([]string, error) {
@@ -105,7 +108,7 @@ func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpo
 		return nil, "", err
 	}
 
-	var chartURL string
+	var chartURL, chartDigest string
 	for _, entry := range entries {
 		if entry.Version != version {
 			continue
@@ -117,6 +120,7 @@ func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpo
 		if err != nil {
 			return nil, "", fmt.Errorf("resolve chart URL for %q version %q: %w", endpoint.Repository, version, err)
 		}
+		chartDigest = entry.Digest
 		break
 	}
 
@@ -126,7 +130,13 @@ func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpo
 
 	if registry.IsOCI(chartURL) {
 		data, err := pullIndexedOCIChart(ctx, endpoint, chartURL, creds, store)
-		return data, chartURL, err
+		if err != nil {
+			return nil, chartURL, err
+		}
+		if err := verifyChartDigest(data, chartDigest); err != nil {
+			return nil, chartURL, fmt.Errorf("verify chart %q: %w", chartURL, err)
+		}
+		return data, chartURL, nil
 	}
 
 	// index.yaml may point at any host; the repository credentials belong to the
@@ -142,6 +152,11 @@ func (t *Transporter) pullLegacyChart(ctx context.Context, endpoint domain.Endpo
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("download chart %q: %w", chartURL, err)
+	}
+	// The archive URL may be on another host than the index; the index digest
+	// is what ties the bytes to the repository the user configured.
+	if err := verifyChartDigest(data, chartDigest); err != nil {
+		return nil, "", fmt.Errorf("verify chart %q: %w", chartURL, err)
 	}
 
 	return data, chartURL, nil

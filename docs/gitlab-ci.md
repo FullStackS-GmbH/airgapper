@@ -9,11 +9,12 @@ It defines a single job that runs the airgapper container image and executes the
 
 ## How to Use
 
-Include the component in your `.gitlab-ci.yml`:
+Include the component in your `.gitlab-ci.yml`.
+Replace `<group>/<project>` with the path of the GitLab project that hosts this repository; the last segment, `airgapper`, is the component name taken from `templates/airgapper.yml`:
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/universal-airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: run
       config-folder: ${CI_PROJECT_DIR}
@@ -57,7 +58,7 @@ The file variable creates a temporary file during the pipeline and sets the env 
 ## What the Job Does
 
 1. Pulls the airgapper container image from the configured registry.
-2. Prints the config files for visibility (debug aid).
+2. Prints the config files airgapper reads (the folder's `*.config.airgapper.yaml` / `*.config.airgapper.yml` files, or the single file `config-folder` points to) for visibility (debug aid), so keep secrets out of them.
 3. Runs `/airgapper sync` with the provided config folder, credentials file, and optional debug flag.
 4. The job uses `rules: - when: always`, so it runs on every pipeline unless overridden.
 
@@ -65,11 +66,11 @@ The file variable creates a temporary file during the pipeline and sets the env 
 
 ### Minimal
 
-Place your `*.airgapper.yaml` config files in the repository root and set the `UNIVERSAL_AIRGAPPER_CREDS` CI variable:
+Place your `*.config.airgapper.yaml` config files in the repository root and set the `UNIVERSAL_AIRGAPPER_CREDS` CI variable:
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/universal-airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: run
 ```
@@ -78,7 +79,7 @@ include:
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/universal-airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: sync
       config-folder: ${CI_PROJECT_DIR}/airgapper-configs
@@ -89,7 +90,7 @@ include:
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/universal-airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: run
       config-folder: ${CI_PROJECT_DIR}
@@ -101,7 +102,7 @@ include:
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/universal-airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: run
       image_tag: "1.0.0"
@@ -115,7 +116,7 @@ If you mirror the airgapper image to an internal registry:
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/universal-airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: run
       image_registry: registry.internal.corp

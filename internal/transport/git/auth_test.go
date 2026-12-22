@@ -19,7 +19,7 @@ import (
 func TestCredToTransportAuth_NilCredentialIsAnonymous(t *testing.T) {
 	t.Parallel()
 
-	auth, err := credToTransportAuth(nil)
+	auth, err := credToTransportAuth(nil, "")
 	require.NoError(t, err)
 	assert.Nil(t, auth, "a nil credential must yield anonymous access, not empty basic auth")
 }
@@ -32,7 +32,7 @@ func TestCredToTransportAuth_BasicAuth(t *testing.T) {
 		Type:     domain.CredentialTypeGit,
 		Username: "octocat",
 		Password: "ghp_token",
-	})
+	}, "")
 	require.NoError(t, err)
 
 	basic, ok := auth.(*http.BasicAuth)
@@ -50,7 +50,7 @@ func TestCredToTransportAuth_AzureSentinelReadsEnvVar(t *testing.T) {
 		Type:     domain.CredentialTypeGit,
 		Username: azureReposAuthSentinel,
 		Password: "AZURE_REPOS_TOKEN",
-	})
+	}, "")
 	require.NoError(t, err)
 
 	basic, ok := auth.(*http.BasicAuth)
@@ -62,18 +62,16 @@ func TestCredToTransportAuth_AzureSentinelReadsEnvVar(t *testing.T) {
 }
 
 func TestCredToTransportAuth_AzureSentinelWithUnsetEnvVar(t *testing.T) {
-	// An unset variable yields an empty password rather than leaking the name.
-	// Authentication then fails at the remote, which is the correct outcome.
+	// An unset variable is a configuration error naming the variable, not an
+	// empty password that fails later at the remote.
 	auth, err := credToTransportAuth(&domain.Credential{
 		Type:     domain.CredentialTypeGit,
 		Username: azureReposAuthSentinel,
 		Password: "DEFINITELY_NOT_SET_AIRGAPPER_TEST",
-	})
-	require.NoError(t, err)
-
-	basic, ok := auth.(*http.BasicAuth)
-	require.True(t, ok)
-	assert.Empty(t, basic.Password)
+	}, "")
+	require.Error(t, err)
+	assert.Nil(t, auth)
+	assert.Contains(t, err.Error(), "DEFINITELY_NOT_SET_AIRGAPPER_TEST")
 }
 
 func TestCredToTransportAuth_SSHKeyTakesPrecedence(t *testing.T) {
@@ -89,7 +87,7 @@ func TestCredToTransportAuth_SSHKeyTakesPrecedence(t *testing.T) {
 		Username:   "octocat",
 		Password:   "ghp_token",
 		SSHKeyPath: missing,
-	})
+	}, "")
 
 	require.Error(t, err)
 	assert.Nil(t, auth)
@@ -105,7 +103,7 @@ func TestCredToTransportAuth_SSHKeyLoads(t *testing.T) {
 	auth, err := credToTransportAuth(&domain.Credential{
 		Type:       domain.CredentialTypeGit,
 		SSHKeyPath: path,
-	})
+	}, "")
 	require.NoError(t, err)
 	require.NotNil(t, auth)
 	assert.Equal(t, "ssh-public-keys", auth.Name())

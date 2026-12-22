@@ -7,8 +7,10 @@ import (
 	"io"
 	"log/slog"
 
+	"github.com/opencontainers/go-digest"
 	"go.podman.io/image/v5/copy"
 	"go.podman.io/image/v5/docker"
+	"go.podman.io/image/v5/docker/reference"
 	"go.podman.io/image/v5/types"
 
 	"github.com/fullstacks-gmbh/airgapper/internal/domain"
@@ -87,28 +89,71 @@ func (t *Transporter) syncVersion(ctx context.Context, resource domain.Resource,
 			[]domain.OperationRecord{op(domain.OpFail, "resolve target credentials: "+err.Error())}
 	}
 
-	exists, err := t.Exists(ctx, resource.Destination, version, dstCred)
-	if err != nil {
+	// One HEAD request tells whether the tag exists and, for push_mode update,
+	// what it currently holds.
+	dstDigest, err := t.ResolveDigest(ctx, resource.Destination, version, dstCred)
+	exists := err == nil
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		checkErr := fmt.Errorf("check destination: %w", err)
 		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: checkErr, Message: checkErr.Error()},
 			[]domain.OperationRecord{op(domain.OpFail, checkErr.Error())}
 	}
 
-	if opts.DryRun {
-		return transport.DryRunResult(resource.PushMode, version, exists, logger, op)
+	// pin resolves the source tag to its manifest digest, once. Everything
+	// after it, the comparison, the scan and the copy, works on that digest,
+	// so a tag that moves meanwhile cannot change what is scanned or copied.
+	var srcDigest string
+	pin := func() (string, error) {
+		if srcDigest == "" {
+			d, err := t.ResolveDigest(ctx, resource.Source, version, srcCred)
+			if err != nil {
+				return "", fmt.Errorf("resolve source digest: %w", err)
+			}
+			srcDigest = d
+		}
+		return srcDigest, nil
 	}
 
-	if exists && resource.PushMode == domain.PushModeSkip {
-		logger.Info("image already exists at destination, skipping")
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusSkipped, Message: "already exists"},
-			[]domain.OperationRecord{op(domain.OpSkip, "already exists")}
+	action, err := transport.Plan(resource.PushMode, exists, func() (bool, error) {
+		src, err := pin()
+		if err != nil {
+			return false, err
+		}
+		return t.contentMatches(ctx, resource, src, dstDigest, srcCred, dstCred, logger)
+	})
+	if err != nil {
+		cmpErr := fmt.Errorf("compare with source: %w", err)
+		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: cmpErr, Message: cmpErr.Error()},
+			[]domain.OperationRecord{op(domain.OpFail, cmpErr.Error())}
 	}
 
-	srcRef, err := registry.ParseRef(srcRefStr)
+	// Only a version that will be written is scanned, and the scan sees the
+	// digest the copy below reads. A dry run without a scanner decides from
+	// the destination alone.
+	if action.Writes() && (!opts.DryRun || opts.Scan != nil) {
+		if err := t.vet(ctx, resource, version, pin, opts); err != nil {
+			return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: err, Message: err.Error()},
+				[]domain.OperationRecord{op(domain.OpFail, err.Error())}
+		}
+		logger = logger.With("digest", srcDigest)
+	}
+	if vr, ops, done := transport.Settle(action, opts.DryRun, version, logger, op); done {
+		return vr, ops
+	}
+
+	// Copy by digest, then tag the copy at the destination.
+	pinned := pinnedRef(resource.Source, srcDigest)
+	pinnedSrc, err := registry.ParseRef(pinned)
 	if err != nil {
 		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: err},
 			[]domain.OperationRecord{op(domain.OpFail, err.Error())}
 	}
+	tagSrc, err := registry.ParseRef(srcRefStr)
+	if err != nil {
+		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: err},
+			[]domain.OperationRecord{op(domain.OpFail, err.Error())}
+	}
+	srcRef := copySource(tagSrc, pinnedSrc, digest.Digest(srcDigest), resource.PolicyPath)
 	dstRef, err := registry.ParseRef(dstRefStr)
 	if err != nil {
 		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: err},
@@ -130,14 +175,46 @@ func (t *Transporter) syncVersion(ctx context.Context, resource domain.Resource,
 
 	logger.Info("image copied successfully")
 
-	var ops []domain.OperationRecord
-	ops = append(ops, op(domain.OpPull, "pulled from source"))
-	if exists && resource.PushMode == domain.PushModeForce {
-		ops = append(ops, op(domain.OpOverwrite, "force pushed (overwritten)"))
-	} else {
-		ops = append(ops, op(domain.OpPush, "pushed to destination"))
+	vr, written := transport.Written(action, version, "copied", op)
+	return vr, []domain.OperationRecord{op(domain.OpPull, "pulled "+pinned), written}
+}
+
+// vet pins a version that is about to be written and runs the scan hook on
+// it, if one is set.
+func (t *Transporter) vet(ctx context.Context, resource domain.Resource, version string, pin func() (string, error), opts domain.SyncOptions) error {
+	d, err := pin()
+	if err != nil {
+		return err
 	}
-	return domain.VersionResult{Version: version, Status: domain.SyncStatusSynced, Message: "copied"}, ops
+	artifact, err := scanArtifact(resource.Source, version, d)
+	if err != nil {
+		return err
+	}
+	return opts.ScanArtifact(ctx, artifact)
+}
+
+// scanArtifact describes the source image at digest for a scanner. The
+// registry and repository are normalized as Docker does, so "ubuntu" becomes
+// docker.io and library/ubuntu: a scanner template like
+// "{registry}/{repository}:{tag}" then yields a reference every tool accepts.
+func scanArtifact(source domain.Endpoint, version, digest string) (domain.ArtifactRef, error) {
+	named, err := reference.ParseNormalizedNamed(source.String())
+	if err != nil {
+		return domain.ArtifactRef{}, fmt.Errorf("parse source %q: %w", source.String(), err)
+	}
+	return domain.ArtifactRef{
+		Type:       domain.ResourceTypeImage,
+		Registry:   reference.Domain(named),
+		Repository: reference.Path(named),
+		Version:    version,
+		Digest:     digest,
+	}, nil
+}
+
+// pinnedRef references the manifest with the given digest in the endpoint's
+// repository.
+func pinnedRef(ep domain.Endpoint, digest string) string {
+	return ep.String() + "@" + digest
 }
 
 // copyOptions selects which instances of a multi-platform index are copied.
@@ -186,6 +263,29 @@ func copyImage(ctx context.Context, dst, src types.ImageReference, policyPath st
 		return fmt.Errorf("copy image: %w", err)
 	}
 	return nil
+}
+
+// ResolveDigest returns the manifest digest ("sha256:...") that the tag
+// version currently points to at endpoint. For a multi-platform image it is the
+// digest of the index. It is the identity push_mode update compares, and it
+// pins a mutable tag to immutable content. A tag that does not exist yields an
+// error wrapping domain.ErrNotFound; any other failure is returned as it is.
+func (t *Transporter) ResolveDigest(ctx context.Context, endpoint domain.Endpoint, version string, creds *domain.Credential) (string, error) {
+	refStr := buildRef(endpoint, version)
+	ref, err := registry.ParseRef(refStr)
+	if err != nil {
+		return "", fmt.Errorf("parse reference %q: %w", refStr, err)
+	}
+
+	var d digest.Digest
+	err = t.retry.Do(ctx, t.logger, "resolve digest", func() (err error) {
+		d, err = registry.ManifestDigest(ctx, registry.SystemContext(creds, endpoint.Insecure, endpoint.CACertPath), ref)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return d.String(), nil
 }
 
 // Exists checks whether a specific image tag exists at the given endpoint. An

@@ -96,7 +96,9 @@ Layer 4 (Infrastructure) implements interfaces defined in Layer 3.
 - `helm.go` - `helm` subcommand group.
   Parent command for Helm-related utilities.
 - `helm_images.go` - `helm images` subcommand.
-  Pulls and renders Helm charts, extracts image references, writes an airgapper image config YAML ready for `airgapper sync`.
+  Pulls and renders Helm charts and extracts image references; it only reads charts and never contacts a target.
+  Without `--target-registry` it writes an extraction-only image list (top-level key `images`, no destination, rejected by the config loader); with `--target-registry` it writes image sync resources ready for `airgapper sync`.
+  `--target-credentials-ref` is only written as `target_credentials_ref` and never derives the destination; using it alone is deprecated and falls back to the reference as destination prefix.
 - `version.go` - `version` subcommand.
   Prints version, commit SHA, build date (injected via ldflags).
 
@@ -115,17 +117,18 @@ Layer 4 (Infrastructure) implements interfaces defined in Layer 3.
 
 **Components**:
 
-- `loader.go` - Discovers `*.airgapper.yaml` / `*.airgapper.yml` files in the config folder.
+- `loader.go` - Discovers `*.config.airgapper.yaml` / `*.config.airgapper.yml` files in the config folder (credentials: `*.creds.airgapper.yaml` / `*.creds.airgapper.yml`).
   Merges multiple files by appending resource lists.
   Uses `gopkg.in/yaml.v3` for parsing.
 - `types.go` - Typed Go structs for config file content (mirrors the YAML schema).
 - `validate.go` - Validates the merged config: required fields, valid enum values, valid regex patterns, no conflicting settings.
 
 **Merge strategy**: When multiple config files are found, their `resources` arrays are concatenated.
-Scanner definitions and credential definitions are merged by name (last wins with a warning on duplicates).
+Scanner lists are concatenated too, and a scanner name defined twice is a validation error.
+Credential entries are indexed by name and type; a duplicate name for the same type logs a warning and the last one wins.
 
-**Config file naming**: Files must match `*.airgapper.yaml` or `*.airgapper.yml`.
-This replaces the Python version's `*.cnairgapper.yaml` pattern - but we also accept `*.cnairgapper.yaml` for backward compatibility.
+**Config file naming**: In a folder, only files matching `*.config.airgapper.yaml` or `*.config.airgapper.yml` are loaded.
+This replaces the Python version's `*.cnairgapper.yaml` pattern, which is not accepted.
 
 ### Block 3: Domain Core (`internal/domain/`)
 
@@ -161,15 +164,23 @@ No other internal packages.
 For each resource:
   1. Select transporter by resource type (engine map lookup)
   2. Expand version patterns (regex matching against remote)
-  3. For each version:
-     a. Check if version exists at destination (transporter.Exists())
+  3. If a scanner is configured → pass it to the transporter as SyncOptions.Scan
+  4. Call transporter.Sync(); for each version the transporter:
+     a. Checks whether the version exists at the destination
      b. If exists AND push_mode=skip → mark as Skipped
-     c. If scanner configured → run scanner on source artifact
-        - If scan fails → mark as Failed, continue to next version
-     d. If dry-run → log "would sync", mark as Skipped
-     e. Call transporter.Sync() → mark as Synced or Failed
-  4. Aggregate results for the resource
+        If exists AND push_mode=update → compare source and destination digests;
+        equal → mark as Unchanged, different → copy (reported as updated)
+     c. Pins a version it will write to its source digest (commit for git)
+     d. If a scanner is configured → scan the pinned artifact
+        - If the scan fails → mark as Failed, continue to next version
+     e. If dry-run → log "would sync", mark as Skipped
+     f. Copy exactly the pinned content → mark as Synced or Failed
+  5. Fail any version reported Synced without a passing scan (a transporter
+     that ignored SyncOptions.Scan), then aggregate results for the resource
 ```
+
+Only versions that are written are scanned: an already-mirrored version is never re-scanned, so a CVE published later cannot fail a run that would push nothing.
+A dry run scans the versions it would write.
 
 **Concurrency**: Resources are synced concurrently using `errgroup.Group` with a configurable concurrency limit.
 Versions within a single resource are synced sequentially to avoid overwhelming a single registry.
@@ -310,7 +321,7 @@ User runs: airgapper sync --config ./configs/ --credentials ./creds/
    ├─ Parse flags, fall back to AIRGAPPER_* env vars
    ├─ Initialize slog (JSON, level from --debug)
    ├─ config.Load("./configs/")
-   │   ├─ Discover *.airgapper.yaml files
+   │   ├─ Discover *.config.airgapper.yaml files
    │   ├─ Parse and merge YAML
    │   └─ Validate merged config → Config struct
    ├─ credentials.NewFileStore("./creds/")
@@ -330,6 +341,7 @@ User runs: airgapper sync --config ./configs/ --credentials ./creds/
    │   ├─ For each version (sequentially):
    │   │   ├─ transporter.Exists(destination, version) → bool
    │   │   ├─ If exists && push_mode=skip → VersionResult{Skipped}
+   │   │   ├─ If exists && push_mode=update && same digest → VersionResult{Unchanged}
    │   │   ├─ If scanner configured:
    │   │   │   └─ scanner.Scan(artifact) → ScanResult
    │   │   │       └─ If !passed → VersionResult{Failed}
@@ -339,7 +351,7 @@ User runs: airgapper sync --config ./configs/ --credentials ./creds/
    └─ Collect all SyncResults
 
 3. CLI Layer
-   ├─ Print summary table (synced / skipped / failed per resource)
+   ├─ Print summary table (synced / skipped / unchanged / failed per resource)
    ├─ If any failed → exit 1
    └─ Else → exit 0
 ```
@@ -362,12 +374,12 @@ User runs: airgapper sync --config ./configs/ --credentials ./creds/
 ### Config File Schema
 
 ```yaml
-# *.airgapper.yaml
+# *.config.airgapper.yaml
 
 # Optional: scanner definitions (generic external commands)
 scanners:
   - name: "trivy"
-    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {registry}/{repository}:{tag}"
+    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {source}"
     success_code: 0          # Expected exit code for "scan passed" (default: 0)
     timeout: 300             # Command timeout in seconds (default: 300)
 
@@ -379,7 +391,7 @@ resources:
     destination: "internal-registry.corp/mirror/app"
     source_credentials_ref: "source-registry"    # Optional
     target_credentials_ref: "internal-registry"   # Optional
-    push_mode: "skip"                             # skip | force (default: skip)
+    push_mode: "skip"                             # skip | force | update (default: skip)
     scanner_ref: "trivy"                          # Optional scanner reference
     tags:
       - "v1.0.0"
@@ -392,7 +404,7 @@ resources:
     source_chart: "bitnamicharts/postgresql"
     destination_registry: "internal-registry.corp"
     destination_repo: "charts"
-    push_mode: "skip"                             # skip | overwrite (default: skip)
+    push_mode: "skip"                             # skip | force | update (default: skip)
     versions:
       - "16.0.0"
       - "16\\..*"     # Regex: all 16.x versions
@@ -403,7 +415,7 @@ resources:
     destination_repo: "git@internal-git.corp:mirror/project.git"
     source_credentials_ref: "github-ssh"          # Optional
     target_credentials_ref: "internal-git-ssh"    # Optional
-    push_mode: "skip"                             # skip | push | force (default: skip)
+    push_mode: "skip"                             # skip | force | update (default: skip)
     refs:
       - "main"
       - "release/.*"  # Regex: all release branches
@@ -501,7 +513,8 @@ git:
 
 1. **By reference**: If a resource specifies `source_credentials_ref` or `target_credentials_ref`, look up the credential by name.
    Error if not found.
-2. **By hostname**: If no explicit reference, extract the hostname from the endpoint URL and search for a credential whose `name` matches the hostname.
+2. **By hostname**: If no explicit reference, try the endpoint as configured, then its host with port, then the bare hostname, then (for Docker Hub images) `docker.io`, `registry-1.docker.io` and `index.docker.io`; the first credential of the resource's type with a matching `name` wins.
+   `registry.ResolveCredentials` implements this centrally (`registry.HostLookupKeys` lists the names); see [credentials.md](../credentials.md#resolution-order).
 3. **Anonymous**: If no credential is found, proceed with anonymous access (no auth headers).
 
 ### Azure Repos Workaround
@@ -578,9 +591,9 @@ If the URL points to an `index.yaml`-based repository (detected by fetching `/in
 3. **Push**: Push the ref to the `target` remote.
     - `skip`: Check if ref exists at destination first.
       If yes, skip.
-    - `push`: Standard push.
-      Fails if destination ref is ahead.
     - `force`: Force push (equivalent to `git push --force`).
+    - `update`: Compare the object the ref points to at source and destination
+      (commit, or tag object for annotated tags); force push only when they differ.
 4. **Cleanup**: Remove the temp directory.
 
 **Ref pattern matching**:
@@ -605,20 +618,24 @@ It replaces all tool-specific scanner implementations from the Python version.
 ```yaml
 scanners:
   - name: "trivy"
-    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {registry}/{repository}:{tag}"
+    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {source}"
     success_code: 0
     timeout: 300
 ```
 
 **Placeholders** (substituted at runtime):
 
-| Placeholder     | Description                          | Example                                 |
-| --------------- | ------------------------------------ | --------------------------------------- |
-| `{registry}`    | Registry hostname                    | `registry.example.com`                  |
-| `{repository}`  | Repository path                      | `team/app`                              |
-| `{tag}`         | Image tag / chart version / git ref  | `v1.0.0`                                |
-| `{source}`      | Full source reference                | `registry.example.com/team/app:v1.0.0`  |
-| `{type}`        | Resource type                        | `image`, `helm`, `git`                  |
+| Placeholder     | Description                                    | Example                                     |
+| --------------- | ---------------------------------------------- | ------------------------------------------- |
+| `{registry}`    | Registry hostname (Docker-normalized)          | `registry.example.com`, `docker.io`         |
+| `{repository}`  | Repository path                                | `team/app`, `library/ubuntu`                |
+| `{tag}`         | Image tag / chart version / git ref            | `v1.0.0`                                    |
+| `{digest}`      | Pin: manifest or archive digest, git commit    | `sha256:...`                                |
+| `{source}`      | Source reference pinned to the digest          | `registry.example.com/team/app@sha256:...`  |
+| `{type}`        | Resource type                                  | `image`, `helm`, `git`                      |
+
+**Pinning**: the transporter calls the scanner through `SyncOptions.Scan` (a `domain.ScanFunc`) after it has decided to write a version and resolved the version to immutable content, and then copies exactly that content: an image or OCI chart by manifest digest, a chart from an HTTP repository as the one downloaded archive the digest was computed of, a git ref as the resolved object.
+An image with a signature policy is read from its tag instead, through a source that opens only while the tag still serves the pinned digest, so signature identities are still matched against the tag.
 
 **Execution**:
 
@@ -840,11 +857,11 @@ Global flags:
 
 ### Exit Codes
 
-| Code  | Meaning                                                       |
-| ----- | ------------------------------------------------------------- |
-| 0     | All resources synced successfully (or skipped per push_mode)  |
-| 1     | At least one resource/version failed to sync                  |
-| 2     | Configuration or usage error (invalid flags, missing config)  |
+| Code  | Meaning                                                                |
+| ----- | ---------------------------------------------------------------------- |
+| 0     | All resources synced successfully (or skipped/unchanged per push_mode) |
+| 1     | At least one resource/version failed to sync                           |
+| 2     | Configuration or usage error (invalid flags, missing config)           |
 
 ### Output
 
@@ -855,8 +872,9 @@ Global flags:
 [image] docker.io/library/ubuntu:20.04 → internal.corp/ubuntu:20.04  SKIPPED (exists)
 [helm]  docker.io/bitnamicharts/postgresql:16.0.0 → internal.corp/charts:16.0.0  SYNCED
 [git]   github.com:org/project main → internal-git:mirror/project main  FAILED (auth)
+[image] docker.io/library/nginx:latest → internal.corp/nginx:latest  UNCHANGED (content matches source)
 
-Summary: 2 synced, 1 skipped, 1 failed
+Summary: 2 synced, 1 skipped, 1 unchanged, 1 failed
 ```
 
 **Debug mode**: Full JSON structured logs interleaved with status output.
@@ -963,8 +981,10 @@ universal-airgapper-golang/
 │   │   ├── engine_test.go
 │   │   └── result_test.go
 │   ├── helmimages/
-│   │   ├── extractor.go             # Chart rendering, image extraction, output YAML
-│   │   └── extractor_test.go
+│   │   ├── extractor.go             # Chart rendering, image extraction
+│   │   ├── extractor_test.go
+│   │   ├── output.go                # Image list and image sync config YAML
+│   │   └── output_test.go
 │   ├── logging/
 │   │   └── logger.go                # slog setup
 │   └── cli/

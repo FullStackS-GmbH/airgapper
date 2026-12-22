@@ -114,8 +114,8 @@ The Container diagram zooms into Universal Airgapper to show its deployable unit
 │  ┌──────────────────┐  ┌──────────────────┐                  │
 │  │  YAML Config     │  │ YAML Credentials │                  │
 │  │  Files           │  │  Files           │                  │
-│  │                  │  │                  │                  │
-│  │ *.airgapper.yaml │  │Organized by type │                  │
+│  │ *.config.        │  │                  │                  │
+│  │  airgapper.yaml  │  │Organized by type │                  │
 │  │ Merged at load   │  │image/helm/git    │                  │
 │  └──────────────────┘  └──────────────────┘                  │
 │                                                              │
@@ -172,7 +172,7 @@ The Component diagram shows the internal building blocks of the Go binary, organ
 │  ║  │  internal/config/types.go     — Typed config structs            │  ║  │
 │  ║  │                                                                 │  ║  │
 │  ║  │  Responsibilities:                                              │  ║  │
-│  ║  │  • Discover *.airgapper.yaml files in config folder             │  ║  │
+│  ║  │  • Discover *.config.airgapper.yaml files in config folder      │  ║  │
 │  ║  │  • Merge multiple config files into unified config              │  ║  │
 │  ║  │  • Unmarshal into typed Go structs                              │  ║  │
 │  ║  │  • Validate all fields, fail fast on errors                     │  ║  │
@@ -203,7 +203,7 @@ The Component diagram shows the internal building blocks of the Go binary, organ
 │  ║  │  Responsibilities:                                              │  ║  │
 │  ║  │  • Iterate over resources from config                           │  ║  │
 │  ║  │  • Select transporter by resource type (Strategy pattern)       │  ║  │
-│  ║  │  • Run scanner before sync if configured                        │  ║  │
+│  ║  │  • Hand the scanner to the transporter (scan before each write) │  ║  │
 │  ║  │  • Invoke transporter.Sync() for each resource                  │  ║  │
 │  ║  │  • Aggregate results (synced, skipped, failed)                  │  ║  │
 │  ║  │  • Respect dry-run mode (skip all write operations)             │  ║  │
@@ -249,7 +249,7 @@ The Component diagram shows the internal building blocks of the Go binary, organ
 │  ║  │  • Clone specific refs  │                                          ║  │
 │  ║  │  • HTTPS + SSH auth     │                                          ║  │
 │  ║  │  • Push modes           │                                          ║  │
-│  ║  │    (skip/push/force)    │                                          ║  │
+│  ║  │    (skip/force/update)  │                                          ║  │
 │  ║  │  • Regex ref matching   │                                          ║  │
 │  ║  └─────────────────────────┘                                          ║  │
 │  ╚═══════════════════════════════════════════════════════════════════════╝  │
@@ -292,7 +292,7 @@ type Transporter interface {
     Type() string
 
     // Sync copies a single versioned artifact from source to destination.
-    // It respects PushMode (skip, force, overwrite) and dry-run settings.
+    // It respects PushMode (skip, force, update) and dry-run settings.
     // Returns a SyncResult with per-version outcomes.
     Sync(ctx context.Context, resource Resource, opts SyncOptions) (*SyncResult, error)
 
@@ -340,7 +340,7 @@ type Resource struct {
     Source                 Endpoint      // Source registry/repo
     Destination            Endpoint      // Destination registry/repo
     Versions               []string      // Tags, versions, or refs (may contain regex)
-    PushMode               PushMode      // skip, force, overwrite
+    PushMode               PushMode      // skip, force (alias overwrite), update
     ScannerRef             string        // Optional scanner name reference
     SourceCredentialsRef   string        // Optional source credentials reference
     TargetCredentialsRef   string        // Optional target credentials reference
@@ -358,6 +358,7 @@ type SyncOptions struct {
     DryRun         bool
     Credentials    CredentialStore
     Logger         *slog.Logger
+    Scan           ScanFunc // Vets each pinned artifact before it is written
 }
 
 // SyncResult reports the outcome of syncing a single resource.
@@ -382,6 +383,7 @@ type ArtifactRef struct {
     Registry   string
     Repository string
     Version    string
+    Digest     string // Pin of Version: manifest/archive digest or git commit
 }
 
 // ScanResult represents the outcome of a security scan.
@@ -416,16 +418,17 @@ const (
 
 type PushMode string
 const (
-    PushModeSkip      PushMode = "skip"
-    PushModeForce     PushMode = "force"
-    PushModeOverwrite PushMode = "overwrite"
+    PushModeSkip   PushMode = "skip"
+    PushModeForce  PushMode = "force"  // "overwrite" in YAML is an alias
+    PushModeUpdate PushMode = "update" // copy only when the content differs
 )
 
 type SyncStatus string
 const (
-    SyncStatusSynced  SyncStatus = "synced"
-    SyncStatusSkipped SyncStatus = "skipped"
-    SyncStatusFailed  SyncStatus = "failed"
+    SyncStatusSynced    SyncStatus = "synced"
+    SyncStatusSkipped   SyncStatus = "skipped"
+    SyncStatusUnchanged SyncStatus = "unchanged" // update mode, content matches
+    SyncStatusFailed    SyncStatus = "failed"
 )
 
 type CredentialType string

@@ -43,7 +43,19 @@ $[[ inputs.job-name ]]:
     - echo "========================================================"
     - echo "================ Universal Airgapper ==================="
     - echo "====================== CONFIG =========================="
-    - cat $[[ inputs.config-folder ]]/*.yaml
+    # Print only the files airgapper reads: the *.config.airgapper.y(a)ml files
+    # of a folder (the loader's discovery pattern) or the single config file.
+    # Never fail the job here; airgapper itself reports a missing config.
+    - |
+      cfg="$[[ inputs.config-folder ]]"
+      if [ -d "$cfg" ]; then
+        set -- "$cfg"/*.config.airgapper.yaml "$cfg"/*.config.airgapper.yml
+      else
+        set -- "$cfg"
+      fi
+      for f in "$@"; do
+        if [ -f "$f" ]; then echo "--- $f"; cat "$f"; fi
+      done
     - echo "========================================================"
     - |
       /airgapper sync \

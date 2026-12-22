@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -57,11 +58,12 @@ func TestSyncResult_TotalCount(t *testing.T) {
 		{
 			name: "all categories",
 			sr: domain.SyncResult{
-				Synced:  []domain.VersionResult{{Version: "v1"}, {Version: "v2"}},
-				Skipped: []domain.VersionResult{{Version: "v3"}},
-				Failed:  []domain.VersionResult{{Version: "v4"}},
+				Synced:    []domain.VersionResult{{Version: "v1"}, {Version: "v2"}},
+				Skipped:   []domain.VersionResult{{Version: "v3"}},
+				Unchanged: []domain.VersionResult{{Version: "v5"}},
+				Failed:    []domain.VersionResult{{Version: "v4"}},
 			},
-			want: 4,
+			want: 5,
 		},
 		{
 			name: "empty result",
@@ -83,6 +85,24 @@ func TestSyncResult_TotalCount(t *testing.T) {
 			assert.Equal(t, tt.want, tt.sr.TotalCount())
 		})
 	}
+}
+
+func TestSyncResult_VersionResults(t *testing.T) {
+	t.Parallel()
+
+	sr := domain.SyncResult{
+		Failed:    []domain.VersionResult{{Version: "failed"}},
+		Unchanged: []domain.VersionResult{{Version: "unchanged"}},
+		Skipped:   []domain.VersionResult{{Version: "skipped"}},
+		Synced:    []domain.VersionResult{{Version: "synced-1"}, {Version: "synced-2"}},
+	}
+
+	var got []string
+	for _, vr := range sr.VersionResults() {
+		got = append(got, vr.Version)
+	}
+	assert.Equal(t, []string{"synced-1", "synced-2", "skipped", "unchanged", "failed"}, got)
+	assert.Empty(t, (&domain.SyncResult{}).VersionResults())
 }
 
 func TestSyncResult_HasFailures(t *testing.T) {
@@ -155,6 +175,25 @@ func TestArtifactRef_FullRef(t *testing.T) {
 				Version:    "",
 			},
 			want: "ghcr.io/org/app:",
+		},
+		{
+			name: "pinned to a digest",
+			ar: domain.ArtifactRef{
+				Registry:   "docker.io",
+				Repository: "library/ubuntu",
+				Version:    "22.04",
+				Digest:     "sha256:" + strings.Repeat("a", 64),
+			},
+			want: "docker.io/library/ubuntu@sha256:" + strings.Repeat("a", 64),
+		},
+		{
+			name: "pinned git commit",
+			ar: domain.ArtifactRef{
+				Repository: "https://git.example.com/org/repo.git",
+				Version:    "main",
+				Digest:     "0123456789abcdef0123456789abcdef01234567",
+			},
+			want: "https://git.example.com/org/repo.git@0123456789abcdef0123456789abcdef01234567",
 		},
 	}
 

@@ -34,6 +34,11 @@ const (
 	// The configuration value "overwrite" is accepted as an alias and is
 	// normalized to force by ResourceConfig.ToResource.
 	PushModeForce PushMode = "force"
+	// PushModeUpdate overwrites an artifact that already exists at the
+	// destination only when its content differs from the source, compared by
+	// digest (images, charts, files) or object ID (git refs). An artifact whose
+	// content matches is reported as SyncStatusUnchanged.
+	PushModeUpdate PushMode = "update"
 )
 
 // ParsePushMode converts a configuration string into a PushMode. Matching is
@@ -46,6 +51,8 @@ func ParsePushMode(s string) (PushMode, bool) {
 		return PushModeSkip, true
 	case string(PushModeForce), "overwrite":
 		return PushModeForce, true
+	case string(PushModeUpdate):
+		return PushModeUpdate, true
 	}
 	return "", false
 }
@@ -58,6 +65,9 @@ const (
 	SyncStatusSynced SyncStatus = "synced"
 	// SyncStatusSkipped indicates the version was skipped (already exists or dry-run).
 	SyncStatusSkipped SyncStatus = "skipped"
+	// SyncStatusUnchanged indicates the destination already holds the same
+	// content as the source, so nothing was written (push_mode update).
+	SyncStatusUnchanged SyncStatus = "unchanged"
 	// SyncStatusFailed indicates the version sync failed.
 	SyncStatusFailed SyncStatus = "failed"
 )

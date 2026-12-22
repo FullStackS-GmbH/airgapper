@@ -22,18 +22,14 @@ func Validate(cfg *Config) error {
 		return fmt.Errorf("config is nil: %w", domain.ErrInvalidConfig)
 	}
 
-	// Validate scanner name uniqueness.
-	if err := validateScanners(cfg.Scanners); err != nil {
-		return err
-	}
+	// Collect every problem rather than stopping at the first, so one run shows
+	// everything that needs fixing: scanner problems do not hide resource ones.
+	errs := validateScanners(cfg.Scanners)
 	scanners := make(map[string]bool, len(cfg.Scanners))
 	for _, s := range cfg.Scanners {
 		scanners[strings.TrimSpace(s.Name)] = true
 	}
 
-	// Validate each resource, collecting every problem rather than stopping at
-	// the first so one run shows everything that needs fixing.
-	var errs []error
 	for i, rc := range cfg.Resources {
 		if err := validateResource(i, &rc); err != nil {
 			errs = append(errs, err)
@@ -45,20 +41,23 @@ func Validate(cfg *Config) error {
 	return errors.Join(errs...)
 }
 
-// validateScanners ensures that all scanner names are unique and non-empty.
-func validateScanners(scanners []ScannerConfig) error {
+// validateScanners reports every scanner without a name and every duplicate
+// scanner name.
+func validateScanners(scanners []ScannerConfig) []error {
+	var errs []error
 	seen := make(map[string]bool, len(scanners))
 	for i, s := range scanners {
 		name := strings.TrimSpace(s.Name)
-		if name == "" {
-			return fmt.Errorf("scanner[%d]: name is required: %w", i, domain.ErrInvalidConfig)
+		switch {
+		case name == "":
+			errs = append(errs, fmt.Errorf("scanner[%d]: name is required: %w", i, domain.ErrInvalidConfig))
+		case seen[name]:
+			errs = append(errs, fmt.Errorf("scanner[%d]: duplicate name %q: %w", i, name, domain.ErrInvalidConfig))
+		default:
+			seen[name] = true
 		}
-		if seen[name] {
-			return fmt.Errorf("scanner[%d]: duplicate name %q: %w", i, name, domain.ErrInvalidConfig)
-		}
-		seen[name] = true
 	}
-	return nil
+	return errs
 }
 
 // validateResource checks that a single ResourceConfig has the required fields
@@ -158,8 +157,14 @@ func validateResource(index int, rc *ResourceConfig) error {
 	}
 
 	// Validate push_mode if explicitly set.
-	if _, ok := domain.ParsePushMode(rc.PushMode); !ok {
-		return fmt.Errorf("%s: invalid push_mode %q: %w", prefix, rc.PushMode, domain.ErrInvalidConfig)
+	mode, ok := domain.ParsePushMode(rc.PushMode)
+	if !ok {
+		return fmt.Errorf("%s: invalid push_mode %q, want skip, force, overwrite or update: %w", prefix, rc.PushMode, domain.ErrInvalidConfig)
+	}
+	// A file has no source digest to compare without downloading it, so update
+	// compares the destination against the pinned sha256.
+	if mode == domain.PushModeUpdate && (resType == "file" || resType == "generic") && strings.TrimSpace(rc.SHA256) == "" {
+		return fmt.Errorf("%s: push_mode update for file resources requires sha256, the content the destination is compared with (use force to re-upload on every run): %w", prefix, domain.ErrInvalidConfig)
 	}
 
 	return nil

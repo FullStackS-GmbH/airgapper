@@ -91,13 +91,57 @@ func discoverFiles(dir string, patterns []string) ([]string, error) {
 // decodeStrict unmarshals YAML and rejects unknown keys. A misspelled key such
 // as "policy_pth" would otherwise be dropped silently and leave a security
 // setting off. An empty document is valid and leaves out untouched.
+//
+// A file holds exactly one YAML document. Further documents after a "---"
+// separator are rejected rather than ignored: they would otherwise escape the
+// unknown-key check, and resources or credentials in them would silently be
+// missing from the run. Empty trailing documents (a stray "---" at the end of
+// the file) carry nothing and are accepted.
 func decodeStrict(data []byte, out any) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
-	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+	if err := dec.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return err
 	}
-	return nil
+	for {
+		var extra yaml.Node
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !isEmptyDocument(&extra) {
+			return fmt.Errorf("line %d: a second YAML document (after ---) is not supported, "+
+				"merge the documents or move each into its own file: %w", documentLine(&extra), domain.ErrInvalidConfig)
+		}
+	}
+}
+
+// isEmptyDocument reports whether a decoded YAML document has no content, as
+// produced by a trailing "---" or an explicit null document.
+func isEmptyDocument(doc *yaml.Node) bool {
+	if doc.Kind != yaml.DocumentNode {
+		return doc.Kind == 0
+	}
+	for _, n := range doc.Content {
+		if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!null" {
+			return false
+		}
+	}
+	return true
+}
+
+// documentLine returns the line a decoded document's content starts on.
+func documentLine(doc *yaml.Node) int {
+	if len(doc.Content) > 0 {
+		return doc.Content[0].Line
+	}
+	return doc.Line
 }
 
 // loadSingleFile reads and unmarshals a single YAML config file.

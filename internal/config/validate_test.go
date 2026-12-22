@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -244,6 +245,54 @@ func TestValidate_InvalidPushMode(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, domain.ErrInvalidConfig))
 	assert.Contains(t, err.Error(), "invalid push_mode")
+}
+
+func TestValidate_UpdatePushMode(t *testing.T) {
+	t.Parallel()
+
+	sha := strings.Repeat("ab", 32)
+	tests := []struct {
+		name    string
+		rc      config.ResourceConfig
+		wantErr string
+	}{
+		{
+			name: "image",
+			rc:   config.ResourceConfig{Type: "image", Source: "docker.io/library/nginx", Destination: "registry.local/nginx", Tags: []string{"latest"}, PushMode: "update"},
+		},
+		{
+			name: "helm",
+			rc:   config.ResourceConfig{Type: "helm", SourceRegistry: "oci://ghcr.io/org", SourceChart: "app", DestinationRegistry: "registry.local", DestinationRepo: "charts", Versions: []string{"1.0.0"}, PushMode: "update"},
+		},
+		{
+			name: "git",
+			rc:   config.ResourceConfig{Type: "git", SourceRepo: "https://github.com/org/repo.git", DestinationRepo: "https://git.local/org/repo.git", Refs: []string{"main"}, PushMode: "Update"},
+		},
+		{
+			name: "file with sha256",
+			rc:   config.ResourceConfig{Type: "file", Source: "https://example.com/tool.tar.gz", Destination: "https://repo.local/generic/tool.tar.gz", SHA256: sha, PushMode: "update"},
+		},
+		{
+			name:    "file without sha256",
+			rc:      config.ResourceConfig{Type: "file", Source: "https://example.com/tool.tar.gz", Destination: "https://repo.local/generic/tool.tar.gz", PushMode: "update"},
+			wantErr: "push_mode update for file resources requires sha256",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := config.Validate(&config.Config{Resources: []config.ResourceConfig{tt.rc}})
+			if tt.wantErr != "" {
+				require.ErrorIs(t, err, domain.ErrInvalidConfig)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, domain.PushModeUpdate, tt.rc.ToResource().PushMode)
+		})
+	}
 }
 
 func TestValidate_DuplicateScannerNames(t *testing.T) {

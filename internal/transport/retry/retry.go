@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/docker/distribution/registry/api/errcode"
 	"github.com/go-git/go-git/v5/plumbing"
 	"go.podman.io/image/v5/docker"
 )
@@ -60,9 +61,15 @@ func (p Policy) Do(ctx context.Context, logger *slog.Logger, what string, op fun
 }
 
 // backoff doubles the delay with each attempt and adds jitter (half fixed, half
-// random) so resources that fail together do not retry in lockstep.
+// random) so resources that fail together do not retry in lockstep. It doubles
+// only while below maxDelay, so a large BaseDelay cannot overflow, and treats a
+// negative BaseDelay as zero.
 func (p Policy) backoff(attempt int) time.Duration {
-	d := min(p.BaseDelay<<min(attempt-1, 10), maxDelay)
+	d := max(p.BaseDelay, 0)
+	for i := 1; i < attempt && d > 0 && d < maxDelay; i++ {
+		d *= 2
+	}
+	d = min(d, maxDelay)
 	return d/2 + rand.N(d/2+1)
 }
 
@@ -110,6 +117,12 @@ func httpStatus(err error) (int, bool) {
 		return registryErr.StatusCode, true
 	}
 
+	// A 4xx registry response with a JSON body becomes an error code, e.g.
+	// TOOMANYREQUESTS for Docker Hub's pull rate limit.
+	if code, ok := registryErrorCode(err); ok {
+		return code, true
+	}
+
 	// go-git's UnexpectedError has no Unwrap, so look inside it by hand.
 	var gitErr *plumbing.UnexpectedError
 	if errors.As(err, &gitErr) {
@@ -125,4 +138,24 @@ func httpStatus(err error) (int, bool) {
 		return code, true
 	}
 	return 0, false
+}
+
+// registryErrorCode returns the HTTP status that the registry error code in
+// err stands for. A list of codes is judged by its first, as the registry
+// library does. The UNKNOWN code says nothing about the status: the library
+// also uses it for 4xx bodies it cannot classify, so it is not mapped to 500.
+func registryErrorCode(err error) (int, bool) {
+	var list errcode.Errors
+	if errors.As(err, &list) && len(list) > 0 {
+		return registryErrorCode(list[0])
+	}
+	var coded errcode.ErrorCoder
+	if !errors.As(err, &coded) {
+		return 0, false
+	}
+	code := coded.ErrorCode()
+	if code == errcode.ErrorCodeUnknown {
+		return 0, false
+	}
+	return code.Descriptor().HTTPStatusCode, true
 }

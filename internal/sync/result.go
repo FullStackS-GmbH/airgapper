@@ -14,6 +14,7 @@ type OperationCounts struct {
 	Pull      int
 	Push      int
 	Skip      int
+	Unchanged int
 	Overwrite int
 	Fail      int
 }
@@ -24,6 +25,7 @@ type ResourceTypeSummary struct {
 	Versions   int
 	Synced     int
 	Skipped    int
+	Unchanged  int
 	Failed     int
 	Operations OperationCounts
 }
@@ -42,6 +44,10 @@ type Summary struct {
 
 	// Skipped is the number of versions skipped (already present or dry-run).
 	Skipped int
+
+	// Unchanged is the number of versions whose destination already matched
+	// the source (push_mode update).
+	Unchanged int
 
 	// Failed is the number of versions that failed to sync.
 	Failed int
@@ -64,6 +70,7 @@ func Summarize(results []domain.SyncResult) Summary {
 		s.TotalVersions += r.TotalCount()
 		s.Synced += len(r.Synced)
 		s.Skipped += len(r.Skipped)
+		s.Unchanged += len(r.Unchanged)
 		s.Failed += len(r.Failed)
 
 		// Aggregate operation counts.
@@ -78,6 +85,7 @@ func Summarize(results []domain.SyncResult) Summary {
 		ts.Versions += r.TotalCount()
 		ts.Synced += len(r.Synced)
 		ts.Skipped += len(r.Skipped)
+		ts.Unchanged += len(r.Unchanged)
 		ts.Failed += len(r.Failed)
 		for _, op := range r.Operations {
 			addOp(&ts.Operations, op.Operation)
@@ -99,6 +107,8 @@ func addOp(c *OperationCounts, op domain.OperationType) {
 		c.Push++
 	case domain.OpSkip:
 		c.Skip++
+	case domain.OpUnchanged:
+		c.Unchanged++
 	case domain.OpOverwrite:
 		c.Overwrite++
 	case domain.OpFail:
@@ -134,12 +144,12 @@ func FormatSummary(s Summary) string {
 	var b strings.Builder
 
 	b.WriteString("\n=== Sync Summary ===\n")
-	fmt.Fprintf(&b, "Resources: %d | Versions: %d | Synced: %d | Skipped: %d | Failed: %d\n",
-		s.TotalResources, s.TotalVersions, s.Synced, s.Skipped, s.Failed)
+	fmt.Fprintf(&b, "Resources: %d | Versions: %d | Synced: %d | Skipped: %d | Unchanged: %d | Failed: %d\n",
+		s.TotalResources, s.TotalVersions, s.Synced, s.Skipped, s.Unchanged, s.Failed)
 
-	fmt.Fprintf(&b, "Operations: read=%d pull=%d push=%d skip=%d overwrite=%d fail=%d\n",
+	fmt.Fprintf(&b, "Operations: read=%d pull=%d push=%d skip=%d unchanged=%d overwrite=%d fail=%d\n",
 		s.Operations.Read, s.Operations.Pull, s.Operations.Push,
-		s.Operations.Skip, s.Operations.Overwrite, s.Operations.Fail)
+		s.Operations.Skip, s.Operations.Unchanged, s.Operations.Overwrite, s.Operations.Fail)
 
 	if len(s.ByType) > 0 {
 		b.WriteString("\nBy type:\n")
@@ -148,8 +158,8 @@ func FormatSummary(s Summary) string {
 			if !ok {
 				continue
 			}
-			fmt.Fprintf(&b, "  %s: %d versions (%d synced, %d skipped, %d failed)\n",
-				rt, ts.Versions, ts.Synced, ts.Skipped, ts.Failed)
+			fmt.Fprintf(&b, "  %s: %d versions (%d synced, %d skipped, %d unchanged, %d failed)\n",
+				rt, ts.Versions, ts.Synced, ts.Skipped, ts.Unchanged, ts.Failed)
 		}
 	}
 

@@ -10,13 +10,36 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullstacks-gmbh/airgapper/internal/sync"
 )
+
+// newGitSource creates a local repository with branch main and tag v1.0. A dry
+// run resolves refs at the source like a real run, so the source must exist.
+func newGitSource(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	repo, err := gogit.PlainInit(dir, false)
+	require.NoError(t, err)
+	worktree, err := repo.Worktree()
+	require.NoError(t, err)
+	commit, err := worktree.Commit("first", &gogit.CommitOptions{
+		AllowEmptyCommits: true,
+		Author:            &object.Signature{Name: "test", Email: "test@example.com", When: time.Now()},
+	})
+	require.NoError(t, err)
+	require.NoError(t, repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), commit)))
+	_, err = repo.CreateTag("v1.0", commit, nil)
+	require.NoError(t, err)
+	return dir
+}
 
 func TestSyncDryRunReportsDestinationFailureAndContinues(t *testing.T) {
 	t.Parallel()
@@ -24,18 +47,19 @@ func TestSyncDryRunReportsDestinationFailureAndContinues(t *testing.T) {
 	empty := filepath.Join(dir, "empty.git")
 	_, err := gogit.PlainInit(empty, true)
 	require.NoError(t, err)
+	source := newGitSource(t)
 	configPath := filepath.Join(dir, "git.airgapper.yaml")
 	reportPath := filepath.Join(dir, "report.log")
 	cfg := fmt.Sprintf(`resources:
   - type: git
-    source_repo: https://example.com/source.git
+    source_repo: %s
     destination_repo: %s
     refs: [main, v1.0]
   - type: git
-    source_repo: https://example.com/source.git
+    source_repo: %s
     destination_repo: %s
     refs: [main]
-`, filepath.Join(dir, "missing.git"), empty)
+`, source, filepath.Join(dir, "missing.git"), source, empty)
 	require.NoError(t, os.WriteFile(configPath, []byte(cfg), 0o600))
 	cmd := NewRootCmd("test", "test", "test")
 	var output bytes.Buffer
@@ -43,7 +67,7 @@ func TestSyncDryRunReportsDestinationFailureAndContinues(t *testing.T) {
 	cmd.SetArgs([]string{"sync", "--config", configPath, "--dry-run", "--dry-run-log", reportPath})
 	err = cmd.Execute()
 	require.EqualError(t, err, "sync completed with 2 failures")
-	assert.Contains(t, output.String(), "Resources: 2 | Versions: 3 | Synced: 0 | Skipped: 1 | Failed: 2")
+	assert.Contains(t, output.String(), "Resources: 2 | Versions: 3 | Synced: 0 | Skipped: 1 | Unchanged: 0 | Failed: 2")
 	assert.Contains(t, output.String(), "check destination")
 	assert.Contains(t, output.String(), "dry-run: would sync")
 	report, err := os.ReadFile(reportPath)
@@ -64,10 +88,10 @@ func TestSyncJSONOutput(t *testing.T) {
 	reportPath := filepath.Join(dir, "report.log")
 	cfg := fmt.Sprintf(`resources:
   - type: git
-    source_repo: https://example.com/source.git
+    source_repo: %s
     destination_repo: %s
     refs: [refs/heads/main]
-`, empty)
+`, newGitSource(t), empty)
 	require.NoError(t, os.WriteFile(configPath, []byte(cfg), 0o600))
 
 	out, err := runCLI(t, "sync", "--config", configPath, "--dry-run", "--dry-run-log", reportPath, "--output", "json")

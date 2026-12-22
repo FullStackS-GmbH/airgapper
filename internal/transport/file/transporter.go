@@ -118,7 +118,7 @@ func request(ctx context.Context, client *http.Client, method, rawURL string, bo
 	if method == http.MethodPut {
 		req.ContentLength = size
 		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("X-Checksum-Sha256", digest)
+		req.Header.Set(checksumHeader, digest)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -130,12 +130,24 @@ func request(ctx context.Context, client *http.Client, method, rawURL string, bo
 // Exists checks a destination with HEAD. Only 404 means missing; auth and server
 // errors fail the operation instead of being mistaken for absent files.
 func (t *Transporter) Exists(ctx context.Context, endpoint domain.Endpoint, _ string, cred *domain.Credential) (bool, error) {
+	exists, _, err := t.stat(ctx, endpoint, cred)
+	return exists, err
+}
+
+// checksumHeader carries a file's SHA-256 in hex. It is sent with every upload
+// and, when the server returns it, checked on the response; servers such as
+// Artifactory also report it for stored files, which push_mode update uses.
+const checksumHeader = "X-Checksum-Sha256"
+
+// stat checks a file with HEAD, like Exists, and also returns the SHA-256 the
+// server reports for it in checksumHeader, lowercased, or "" when it reports
+// none.
+func (t *Transporter) stat(ctx context.Context, endpoint domain.Endpoint, cred *domain.Credential) (exists bool, checksum string, err error) {
 	client, transport, err := clientFor(endpoint)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	defer transport.CloseIdleConnections()
-	var exists bool
 	err = t.retry.Do(ctx, t.logger, "check file", func() error {
 		resp, err := request(ctx, client, http.MethodHead, endpoint.Repository, nil, 0, cred, "")
 		if err != nil {
@@ -145,20 +157,24 @@ func (t *Transporter) Exists(ctx context.Context, endpoint domain.Endpoint, _ st
 		defer func() { _ = resp.Body.Close() }()
 		switch {
 		case resp.StatusCode == http.StatusNotFound:
-			exists = false
+			exists, checksum = false, ""
 			return nil
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
-			exists = true
+			exists, checksum = true, strings.ToLower(strings.TrimSpace(resp.Header.Get(checksumHeader)))
 			return nil
 		default:
 			return statusError(resp.StatusCode)
 		}
 	})
-	return exists, err
+	return exists, checksum, err
 }
 
 // Sync downloads a file, optionally verifies SHA-256, then uploads with PUT.
-// Dry runs never download or upload. Existing files follow skip/force semantics.
+// Dry runs never download or upload. Existing files follow skip/force
+// semantics; push_mode update, which requires a configured sha256, replaces an
+// existing file only when the SHA-256 the destination reports differs from it.
+// A destination that reports no checksum cannot be shown to match, so its file
+// is replaced.
 func (t *Transporter) Sync(ctx context.Context, resource domain.Resource, opts domain.SyncOptions) (*domain.SyncResult, error) {
 	result := airtransport.SyncVersions(resource.Versions, func(version string) (domain.VersionResult, []domain.OperationRecord) {
 		op := func(kind domain.OperationType, msg string) domain.OperationRecord {
@@ -178,15 +194,24 @@ func (t *Transporter) Sync(ctx context.Context, resource domain.Resource, opts d
 		if err != nil {
 			return failed(err)
 		}
-		exists, err := t.Exists(ctx, resource.Destination, version, dstCred)
+		exists, checksum, err := t.stat(ctx, resource.Destination, dstCred)
 		if err != nil {
 			return failed(fmt.Errorf("check destination: %w", err))
 		}
-		if opts.DryRun {
-			return airtransport.DryRunResult(resource.PushMode, version, exists, t.logger, op)
+		action, err := airtransport.Plan(resource.PushMode, exists, func() (bool, error) {
+			if resource.SHA256 == "" {
+				return false, errors.New("push_mode update needs the sha256 of the file")
+			}
+			if checksum == "" {
+				t.logger.Info("destination reports no "+checksumHeader+", replacing the file", "destination", resource.Destination.String())
+			}
+			return checksum == resource.SHA256, nil
+		})
+		if err != nil {
+			return failed(fmt.Errorf("compare with source: %w", err))
 		}
-		if exists && resource.PushMode != domain.PushModeForce {
-			return domain.VersionResult{Version: version, Status: domain.SyncStatusSkipped, Message: "already exists"}, []domain.OperationRecord{op(domain.OpSkip, "already exists")}
+		if vr, ops, done := airtransport.Settle(action, opts.DryRun, version, t.logger, op); done {
+			return vr, ops
 		}
 		srcCred, err := resolve(resource.SourceCredentialsRef, resource.Source)
 		if err != nil {
@@ -195,11 +220,8 @@ func (t *Transporter) Sync(ctx context.Context, resource domain.Resource, opts d
 		if err := t.copy(ctx, resource, srcCred, dstCred); err != nil {
 			return failed(err)
 		}
-		kind := domain.OpPush
-		if exists {
-			kind = domain.OpOverwrite
-		}
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusSynced, Message: "uploaded"}, []domain.OperationRecord{op(domain.OpPull, "downloaded and verified"), op(kind, "uploaded")}
+		vr, written := airtransport.Written(action, version, "uploaded", op)
+		return vr, []domain.OperationRecord{op(domain.OpPull, "downloaded and verified"), written}
 	})
 	result.Resource = resource
 	return result, nil
@@ -274,7 +296,7 @@ func (t *Transporter) copy(ctx context.Context, resource domain.Resource, srcCre
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return statusError(resp.StatusCode)
 		}
-		if reported := resp.Header.Get("X-Checksum-Sha256"); reported != "" && !strings.EqualFold(reported, digest) {
+		if reported := resp.Header.Get(checksumHeader); reported != "" && !strings.EqualFold(reported, digest) {
 			return errors.New("destination SHA-256 mismatch")
 		}
 		return nil

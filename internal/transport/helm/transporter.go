@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/opencontainers/go-digest"
 	"go.podman.io/image/v5/docker"
 	"go.podman.io/image/v5/types"
 	"helm.sh/helm/v4/pkg/registry"
@@ -53,19 +54,26 @@ func (t *Transporter) Sync(ctx context.Context, resource domain.Resource, opts d
 		logger = t.logger
 	}
 
-	// syncVersion resolves the effective destination repository (chart name) as
-	// it goes, so it takes a pointer and the resolved copy is reported below.
-	effectiveResource := resource
-	result := transport.SyncVersions(effectiveResource.Versions, func(version string) (domain.VersionResult, []domain.OperationRecord) {
-		return t.syncVersion(ctx, &effectiveResource, version, opts, logger)
+	// Each version derives its destination from the configured one, since the
+	// chart name can differ between versions. The result reports the
+	// destination repository the last pulled chart resolved to.
+	reported := resource
+	result := transport.SyncVersions(resource.Versions, func(version string) (domain.VersionResult, []domain.OperationRecord) {
+		vr, ops, repository := t.syncVersion(ctx, resource, version, opts, logger)
+		if repository != "" {
+			reported.Destination.Repository = repository
+		}
+		return vr, ops
 	})
-	result.Resource = effectiveResource
+	result.Resource = reported
 
 	return result, nil
 }
 
-// syncVersion handles the sync logic for a single chart version.
-func (t *Transporter) syncVersion(ctx context.Context, resource *domain.Resource, version string, opts domain.SyncOptions, logger *slog.Logger) (domain.VersionResult, []domain.OperationRecord) {
+// syncVersion handles the sync logic for a single chart version. Besides the
+// outcome it returns the destination repository the pulled chart resolved to,
+// or "" when the chart was not pulled.
+func (t *Transporter) syncVersion(ctx context.Context, resource domain.Resource, version string, opts domain.SyncOptions, logger *slog.Logger) (domain.VersionResult, []domain.OperationRecord, string) {
 	destination := resource.Destination
 	destination.Repository = destinationChartRepository(resource.Destination.Repository, resource.Source.Repository, resource.DestinationChart)
 
@@ -84,29 +92,41 @@ func (t *Transporter) syncVersion(ctx context.Context, resource *domain.Resource
 			Message:      msg,
 		}
 	}
+	// failed reports err after the operations already done.
+	failed := func(err error, done ...domain.OperationRecord) (domain.VersionResult, []domain.OperationRecord, string) {
+		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: err, Message: err.Error()},
+			append(done, op(domain.OpFail, err.Error())), ""
+	}
 
 	// Resolve credentials.
 	srcCred, err := transportregistry.ResolveCredentials(resource.SourceCredentialsRef, resource.Source.Registry, domain.CredentialTypeHelm, opts.Credentials)
 	if err != nil {
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("resolve source credentials: %w", err)},
-			[]domain.OperationRecord{op(domain.OpFail, "resolve source credentials: "+err.Error())}
+		return failed(fmt.Errorf("resolve source credentials: %w", err))
 	}
 
 	dstCred, err := transportregistry.ResolveCredentials(resource.TargetCredentialsRef, resource.Destination.Registry, domain.CredentialTypeHelm, opts.Credentials)
 	if err != nil {
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("resolve target credentials: %w", err)},
-			[]domain.OperationRecord{op(domain.OpFail, "resolve target credentials: "+err.Error())}
+		return failed(fmt.Errorf("resolve target credentials: %w", err))
 	}
 
-	// settle checks the destination and decides whether the version needs
-	// syncing at all: it returns done=true with the final result for a dry run, a
-	// skip, or a failed check. pulled records whether the chart was already
-	// downloaded, for the operation log.
-	settle := func(dest domain.Endpoint, ref string, pulled bool) (exists, done bool, vr domain.VersionResult, ops []domain.OperationRecord) {
-		var prior []domain.OperationRecord
-		if pulled {
-			prior = []domain.OperationRecord{op(domain.OpPull, "pulled from source")}
+	// sourceDigest resolves the digest of the source chart archive, at most
+	// once per version and only when push_mode update needs it.
+	var srcDigest string
+	sourceDigest := func() (string, error) {
+		if srcDigest != "" {
+			return srcDigest, nil
 		}
+		d, err := t.ChartDigest(ctx, resource.Source, version, srcCred, opts.Credentials)
+		if err != nil {
+			return "", fmt.Errorf("resolve source digest: %w", err)
+		}
+		srcDigest = d
+		return d, nil
+	}
+
+	// decide checks the destination and plans what to do with the version
+	// there.
+	decide := func(dest domain.Endpoint) (transport.Action, error) {
 		// Helm destinations are OCI registries. Force OCI handling for private
 		// registry hostnames that are not part of the source auto-detection list.
 		if !IsOCIRegistry(dest.Registry) {
@@ -114,79 +134,105 @@ func (t *Transporter) syncVersion(ctx context.Context, resource *domain.Resource
 		}
 		exists, err := t.Exists(ctx, dest, version, dstCred)
 		if err != nil {
-			checkErr := fmt.Errorf("check destination: %w", err)
-			return false, true, domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: checkErr, Message: checkErr.Error()},
-				append(prior, op(domain.OpFail, checkErr.Error()))
+			return transport.ActionSkip, fmt.Errorf("check destination: %w", err)
 		}
-		if opts.DryRun {
-			vr, ops = transport.DryRunResult(resource.PushMode, version, exists, logger, op)
-			return exists, true, vr, append(prior, ops...)
+		action, err := transport.Plan(resource.PushMode, exists, func() (bool, error) {
+			want, err := sourceDigest()
+			if err != nil {
+				return false, err
+			}
+			have, err := t.recordedSourceDigest(ctx, dest, version, dstCred)
+			if err != nil {
+				return false, fmt.Errorf("read destination manifest: %w", err)
+			}
+			logger.Debug("comparing chart digests", "src_digest", want, "dst_recorded_digest", have)
+			return have == want, nil
+		})
+		if err != nil {
+			return action, fmt.Errorf("compare with source: %w", err)
 		}
-		if exists && resource.PushMode == domain.PushModeSkip {
-			logger.Info("chart already exists at destination, skipping")
-			return exists, true, domain.VersionResult{Version: version, Status: domain.SyncStatusSkipped, Message: "already exists"},
-				append(prior, op(domain.OpSkip, "already exists"))
-		}
-		return exists, false, domain.VersionResult{}, nil
+		return action, nil
 	}
 
 	// Decide before downloading, using the destination name known from the
 	// configuration, so repeat runs and dry runs do not fetch every chart.
-	exists, done, vr, ops := settle(destination, dstRef, false)
-	if done {
-		return vr, ops
+	action, err := decide(destination)
+	if err != nil {
+		return failed(err)
+	}
+	if !action.Writes() || opts.DryRun {
+		// A dry run decides from the destination alone. With a scanner it
+		// also scans what it would write, without downloading an OCI chart.
+		if action.Writes() && opts.Scan != nil {
+			pin, err := t.sourcePin(ctx, resource.Source, version, srcCred, opts.Credentials)
+			if err != nil {
+				return failed(fmt.Errorf("resolve source digest: %w", err))
+			}
+			if err := opts.ScanArtifact(ctx, chartArtifact(resource.Source, version, pin)); err != nil {
+				return failed(err)
+			}
+		}
+		vr, ops, _ := transport.Settle(action, opts.DryRun, version, logger, op)
+		return vr, ops, ""
 	}
 
-	// Pull chart from source.
+	// Pull the chart pinned to a digest; the scan and the push below both use
+	// exactly this content.
 	logger.Info("pulling chart from source")
-	chartData, srcRef, err := t.pullSourceChart(ctx, resource.Source, version, srcCred, opts.Credentials)
+	chartData, pin, err := t.pullPinnedChart(ctx, resource.Source, version, srcCred, opts.Credentials)
 	if err != nil {
 		logger.Error("failed to pull chart", "error", err)
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("pull chart: %w", err)},
-			[]domain.OperationRecord{op(domain.OpFail, "pull chart: "+err.Error())}
+		return failed(fmt.Errorf("pull chart: %w", err))
 	}
+	pulled := op(domain.OpPull, "pulled from source at "+pin)
+	// Record what was actually pulled, so the next update run compares against
+	// the content that landed at the destination.
+	pulledDigest := digest.FromBytes(chartData)
 
 	chartData, targetChart, err := prepareChartArchive(chartData, resource.DestinationChart)
 	if err != nil {
 		logger.Error("failed to prepare chart", "error", err)
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("prepare chart: %w", err)},
-			[]domain.OperationRecord{op(domain.OpPull, "pulled from source"), op(domain.OpFail, "prepare chart: "+err.Error())}
+		return failed(fmt.Errorf("prepare chart: %w", err), pulled)
 	}
 
 	checkedRef := dstRef
 	destination.Repository = destinationChartRepository(resource.Destination.Repository, resource.Source.Repository, targetChart)
-	resource.Destination.Repository = destination.Repository
 	dstRef = NormalizeOCIRef(destination.Registry, destination.Repository, version)
-	logger = logger.With("dst", dstRef, "chart_name", targetChart)
+	pulled.Destination = dstRef
+	logger = logger.With("dst", dstRef, "chart_name", targetChart, "digest", pin)
 
 	// The chart's own name can differ from the one assumed above; check again
 	// only when the destination actually changed.
 	if dstRef != checkedRef {
-		exists, done, vr, ops = settle(destination, dstRef, true)
-		if done {
-			return vr, ops
+		if action, err = decide(destination); err != nil {
+			vr, ops, _ := failed(err, pulled)
+			return vr, ops, destination.Repository
 		}
+		if !action.Writes() {
+			vr, ops, _ := transport.Settle(action, false, version, logger, op)
+			return vr, append([]domain.OperationRecord{pulled}, ops...), destination.Repository
+		}
+	}
+
+	if err := opts.ScanArtifact(ctx, chartArtifact(resource.Source, version, pin)); err != nil {
+		vr, ops, _ := failed(err, pulled)
+		return vr, ops, destination.Repository
 	}
 
 	// Include the OCI media type in the manifest body and push the final tag
 	// directly, avoiding Helm's digest-upload/GET/tag compatibility failure.
 	logger.Info("pushing chart to destination")
-	err = pushChart(ctx, chartData, destination, version, dstCred)
+	err = pushChart(ctx, chartData, destination, version, dstCred, pulledDigest)
 	if err != nil {
 		logger.Error("failed to push chart", "error", err)
-		return domain.VersionResult{Version: version, Status: domain.SyncStatusFailed, Error: fmt.Errorf("push chart: %w", err)},
-			[]domain.OperationRecord{op(domain.OpPull, "pulled from source"), op(domain.OpFail, "push chart: "+err.Error())}
+		vr, ops, _ := failed(fmt.Errorf("push chart: %w", err), pulled)
+		return vr, ops, destination.Repository
 	}
 
 	logger.Info("chart synced successfully")
 
-	ops = []domain.OperationRecord{op(domain.OpPull, "pulled from source")}
-	if exists && resource.PushMode == domain.PushModeForce {
-		ops = append(ops, op(domain.OpOverwrite, "overwritten at destination"))
-	} else {
-		ops = append(ops, op(domain.OpPush, "pushed to destination"))
-	}
-	return domain.VersionResult{Version: version, Status: domain.SyncStatusSynced, Message: "copied"}, ops
+	vr, written := transport.Written(action, version, "copied", op)
+	return vr, []domain.OperationRecord{pulled, written}, destination.Repository
 }
 
 // PullChartBytes pulls a Helm chart and returns its raw tarball bytes.
@@ -212,21 +258,15 @@ func (t *Transporter) pullSourceChart(ctx context.Context, source domain.Endpoin
 }
 
 func pullOCIChart(ctx context.Context, source domain.Endpoint, ref string, cred *domain.Credential) ([]byte, error) {
-	// Source and destination use separate clients because Helm's Login
-	// installs a host-scoped credential callback on the client.
-	client, err := newRegistryClient(ctx, source, domain.Endpoint{})
+	host, err := registry.GetRegistryHost(ref)
+	if err != nil {
+		return nil, fmt.Errorf("resolve OCI chart registry: %w", err)
+	}
+	// The credential stays in memory, scoped to the chart's registry host:
+	// no Helm Login, which would write it to the user's Helm registry config.
+	client, err := newRegistryClient(ctx, source, host, cred)
 	if err != nil {
 		return nil, fmt.Errorf("create registry client: %w", err)
-	}
-
-	if cred != nil {
-		host, err := registry.GetRegistryHost(ref)
-		if err != nil {
-			return nil, fmt.Errorf("resolve OCI chart registry: %w", err)
-		}
-		if err := client.Login(host, registry.LoginOptBasicAuth(cred.Username, cred.Password)); err != nil {
-			return nil, fmt.Errorf("login to source %q: %w", host, err)
-		}
 	}
 
 	result, err := client.Pull(ref)
@@ -244,12 +284,9 @@ func (t *Transporter) Exists(ctx context.Context, endpoint domain.Endpoint, vers
 		return t.legacyChartExists(ctx, endpoint, version, creds)
 	}
 
-	// Build an OCI reference for the manifest check.
-	refStr := fmt.Sprintf("%s/%s:%s", extractHost(endpoint.Registry), endpoint.Repository, ociTag(version))
-
-	ref, err := transportregistry.ParseRef(refStr)
+	ref, err := ociManifestRef(endpoint, version)
 	if err != nil {
-		return false, fmt.Errorf("parse reference %q: %w", refStr, err)
+		return false, err
 	}
 
 	var exists bool
@@ -269,7 +306,7 @@ func (t *Transporter) ListVersions(ctx context.Context, endpoint domain.Endpoint
 	}
 
 	repo := fmt.Sprintf("%s/%s", extractHost(endpoint.Registry), endpoint.Repository)
-	ref, err := transportregistry.ParseRef(repo)
+	ref, err := parseOCIRef(repo)
 	if err != nil {
 		return nil, fmt.Errorf("parse repo %q: %w", repo, err)
 	}
@@ -298,30 +335,25 @@ func registrySystemContext(creds *domain.Credential, endpoint domain.Endpoint) *
 	return transportregistry.SystemContext(creds, endpoint.Insecure || needsPlainHTTP(endpoint.Registry), endpoint.CACertPath)
 }
 
-// newRegistryClient builds a Helm registry client for the given endpoints. All
-// of its requests follow ctx, see ctxTransport.
-func newRegistryClient(ctx context.Context, source, destination domain.Endpoint) (*registry.Client, error) {
-	opts := []registry.ClientOption{registry.ClientOptWriter(io.Discard)}
-	base := http.RoundTripper(registry.NewTransport(false))
-
-	switch {
-	case (IsOCIRegistry(source.Registry) && needsPlainHTTP(source.Registry)) || needsPlainHTTP(destination.Registry):
-		opts = append(opts, registry.ClientOptPlainHTTP())
-	case source.Insecure || destination.Insecure:
-		base = orasretry.NewTransport(insecureHTTPClient.Transport)
-	case source.CACertPath != "" || destination.CACertPath != "":
-		certDir := source.CACertPath
-		if certDir == "" {
-			certDir = destination.CACertPath
-		}
-		client, err := caCertHTTPClient(certDir)
-		if err != nil {
-			return nil, fmt.Errorf("configure registry client CA cert: %w", err)
-		}
-		base = orasretry.NewTransport(client.Transport)
+// newRegistryClient builds a Helm registry client for the OCI registry host
+// of endpoint. cred (nil for anonymous) is used for host only and never
+// stored, see inMemoryAuthOptions. All of its requests follow ctx, see
+// ctxTransport.
+func newRegistryClient(ctx context.Context, endpoint domain.Endpoint, host string, cred *domain.Credential) (*registry.Client, error) {
+	base, err := ociTransport(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("configure registry client CA cert: %w", err)
 	}
 
-	opts = append(opts, registry.ClientOptHTTPClient(&http.Client{Transport: ctxTransport{base: base, ctx: ctx}}))
+	httpClient := &http.Client{Transport: ctxTransport{base: orasretry.NewTransport(base), ctx: ctx}}
+	opts := []registry.ClientOption{
+		registry.ClientOptWriter(io.Discard),
+		registry.ClientOptHTTPClient(httpClient),
+	}
+	opts = append(opts, inMemoryAuthOptions(httpClient, host, cred)...)
+	if usePlainHTTP(ctx, endpoint, host, base) {
+		opts = append(opts, registry.ClientOptPlainHTTP())
+	}
 	return registry.NewClient(opts...)
 }
 
@@ -370,9 +402,11 @@ func ociTag(version string) string {
 	return strings.ReplaceAll(version, "+", "_")
 }
 
-// extractHost removes the "oci://" prefix and any trailing slashes from a
-// registry string, returning the hostname and optional port. Unlike hostOf it
-// keeps the port, since it feeds registry references and Helm logins.
+// extractHost removes the "oci://", "http://" and "https://" prefixes and any
+// trailing slashes from a registry string, returning the hostname, optional
+// port and optional path. Unlike hostOf it keeps the port, since it feeds
+// registry references. A scheme left in place would make the reference
+// unparsable ("oci://http://host" for an http:// destination).
 func extractHost(registry string) string {
-	return strings.TrimRight(strings.TrimPrefix(registry, "oci://"), "/")
+	return stripRegistryScheme(registry)
 }

@@ -29,8 +29,10 @@ type ScannerConfig struct {
 	// ResourceConfig.ScannerRef.
 	Name string `yaml:"name"`
 
-	// Command is the shell command template to execute. It may contain
-	// placeholders that the scanner engine substitutes at runtime.
+	// Command is the command template to execute. It is split into arguments
+	// and run directly, without a shell (wrap it in sh -c for shell
+	// features). It may contain placeholders that the scanner engine
+	// substitutes at runtime.
 	Command string `yaml:"command"`
 
 	// SuccessCode is the process exit code that indicates a passing scan.
@@ -95,8 +97,9 @@ type ResourceConfig struct {
 	Refs []string `yaml:"refs,omitempty"`
 
 	// PushMode controls how artifacts that already exist at the destination are
-	// handled. Valid values are "skip", "force", and "overwrite". Defaults to
-	// "skip" when empty.
+	// handled. Valid values are "skip", "force" ("overwrite" is an alias), and
+	// "update", which rewrites an existing artifact only when its content
+	// differs from the source. Defaults to "skip" when empty.
 	PushMode string `yaml:"push_mode,omitempty"`
 
 	// ScannerRef is the optional name of a scanner to run before pushing each
@@ -269,20 +272,24 @@ func parseImageEndpoint(ref string) domain.Endpoint {
 	}
 
 	// Split on the first slash. The first segment is the registry if it
-	// contains a dot or colon (port), following Docker's convention.
+	// looks like a host, following Docker's convention.
 	firstPart, rest, found := strings.Cut(ref, "/")
 	if !found {
 		return domain.Endpoint{Repository: ref}
 	}
 
-	if strings.Contains(firstPart, ".") || strings.Contains(firstPart, ":") {
+	// Same rule as Docker's reference normalization: "localhost" and a segment
+	// with uppercase letters (invalid in a repository path) are hosts too.
+	// Getting this wrong would treat localhost/app as a Docker Hub image and
+	// offer it Docker Hub credentials.
+	if strings.ContainsAny(firstPart, ".:") || firstPart == "localhost" || strings.ToLower(firstPart) != firstPart {
 		return domain.Endpoint{
 			Registry:   firstPart,
 			Repository: rest,
 		}
 	}
 
-	// No dot or colon in the first segment — treat the whole string as a
-	// Docker Hub-style short reference (e.g. "library/ubuntu").
+	// Not a host — treat the whole string as a Docker Hub-style short
+	// reference (e.g. "library/ubuntu").
 	return domain.Endpoint{Repository: ref}
 }
