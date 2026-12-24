@@ -111,28 +111,70 @@ func (r *syncRun) workRepo(resource domain.Resource) (*gogit.Repository, error) 
 	return repo, nil
 }
 
-// resolveRef turns a configured ref into a full ref name. Names starting with
-// "refs/" are used as they are. A short name such as "main" or "v1.0" resolves
-// to the branch of that name, else the tag, as git does.
-func (r *syncRun) resolveRef(ctx context.Context, t *Transporter, endpoint domain.Endpoint, ref string, creds *domain.Credential) (string, error) {
-	if strings.HasPrefix(ref, "refs/") {
-		return ref, nil
-	}
+// resolveRef resolves a configured ref against the source, listing its refs
+// once per run. See findRef.
+func (r *syncRun) resolveRef(ctx context.Context, t *Transporter, endpoint domain.Endpoint, ref string, creds *domain.Credential) (*plumbing.Reference, error) {
 	if !r.srcListed {
 		refs, err := t.listRefs(ctx, endpoint, creds)
 		if err != nil {
-			return "", fmt.Errorf("list source refs: %w", err)
+			return nil, fmt.Errorf("list source refs: %w", err)
 		}
 		r.srcRefs, r.srcListed = refs, true
 	}
-	for _, prefix := range []string{"refs/heads/", "refs/tags/"} {
-		for _, candidate := range r.srcRefs {
-			if candidate.Name().String() == prefix+ref {
-				return candidate.Name().String(), nil
+	found := findRef(r.srcRefs, ref)
+	if found == nil {
+		return nil, fmt.Errorf("ref %q not found at source: %w", ref, domain.ErrNotFound)
+	}
+	return found, nil
+}
+
+// commit returns the commit a source ref resolves to: the ref's own target, or
+// for an annotated tag the commit the tag object points to, as advertised by
+// the source ("refs/tags/v1^{}").
+func (r *syncRun) commit(ref *plumbing.Reference) plumbing.Hash {
+	peeled := ref.Name().String() + "^{}"
+	for _, candidate := range r.srcRefs {
+		if candidate.Name().String() == peeled {
+			return candidate.Hash()
+		}
+	}
+	return ref.Hash()
+}
+
+// findRef looks a configured ref up in a remote's advertised refs and returns
+// nil when it is not there. Names starting with "refs/" must match exactly. A
+// short name such as "main" or "v1.0" resolves to the branch of that name,
+// else the tag, as git does.
+func findRef(refs []*plumbing.Reference, ref string) *plumbing.Reference {
+	candidates := []string{ref}
+	if !strings.HasPrefix(ref, "refs/") {
+		candidates = []string{"refs/heads/" + ref, "refs/tags/" + ref}
+	}
+	for _, name := range candidates {
+		for _, candidate := range refs {
+			if candidate.Name().String() == name {
+				return candidate
 			}
 		}
 	}
-	return "", fmt.Errorf("ref %q not found at source: %w", ref, domain.ErrNotFound)
+	return nil
+}
+
+// ResolveDigest returns the object ID (hex) that ref currently points to at
+// endpoint, resolving short names as Sync does. For a branch or a lightweight
+// tag it is the commit; for an annotated tag it is the tag object, which is
+// what a push transfers and what push_mode update compares. A ref that does
+// not exist yields an error wrapping domain.ErrNotFound.
+func (t *Transporter) ResolveDigest(ctx context.Context, endpoint domain.Endpoint, ref string, creds *domain.Credential) (string, error) {
+	refs, err := t.listRefs(ctx, endpoint, creds)
+	if err != nil {
+		return "", err
+	}
+	found := findRef(refs, ref)
+	if found == nil {
+		return "", fmt.Errorf("ref %q not found: %w", ref, domain.ErrNotFound)
+	}
+	return found.Hash().String(), nil
 }
 
 // syncRef handles the sync logic for a single git ref.
@@ -163,53 +205,54 @@ func (t *Transporter) syncRef(ctx context.Context, run *syncRun, resource domain
 			[]domain.OperationRecord{op(domain.OpFail, "resolve target credentials: "+err.Error())}
 	}
 
-	// checkDestination looks the ref up at the destination. A short name matches
-	// a branch or a tag; the exact full name is used once it is known.
-	checkDestination := func(name string) (bool, *domain.VersionResult, []domain.OperationRecord) {
-		exists, err := t.Exists(ctx, resource.Destination, name, dstCred)
-		if err != nil {
-			checkErr := fmt.Errorf("check destination: %w", err)
-			return false, &domain.VersionResult{Version: ref, Status: domain.SyncStatusFailed, Error: checkErr, Message: checkErr.Error()},
-				[]domain.OperationRecord{op(domain.OpFail, checkErr.Error())}
-		}
-		return exists, nil, nil
-	}
-
-	// Dry-run mode: report what would happen without mutating. It needs only the
-	// destination, so the source is not contacted.
-	if opts.DryRun {
-		exists, failed, ops := checkDestination(ref)
-		if failed != nil {
-			return *failed, ops
-		}
-		return airtransport.DryRunResult(resource.PushMode, ref, exists, logger, op)
-	}
-
-	// Resolve short names ("main", "v1.0") to full ref names at the source.
-	fullRef, err := run.resolveRef(ctx, t, resource.Source, ref, srcCred)
-	if err != nil {
+	failed := func(err error) (domain.VersionResult, []domain.OperationRecord) {
 		return domain.VersionResult{Version: ref, Status: domain.SyncStatusFailed, Error: err, Message: err.Error()},
 			[]domain.OperationRecord{op(domain.OpFail, err.Error())}
 	}
 
-	// Check if the ref exists at the destination (for skip mode).
-	exists, failed, ops := checkDestination(fullRef)
-	if failed != nil {
-		return *failed, ops
+	// Resolve short names ("main", "v1.0") to full ref names at the source and
+	// pin the ref to the object it points to now: the scan sees that commit and
+	// exactly that object is pushed. A dry run resolves the ref the same way,
+	// so it reports what a real run would do.
+	srcRef, err := run.resolveRef(ctx, t, resource.Source, ref, srcCred)
+	if err != nil {
+		return failed(err)
+	}
+	fullRef := srcRef.Name().String()
+	commit := run.commit(srcRef)
+	logger = logger.With("full_ref", fullRef, "commit", commit.String())
+
+	// Look the ref up at the destination under its full name. Update mode
+	// compares what it points to on both sides: the commit, or the tag object
+	// of an annotated tag, which is what the push transfers.
+	dstRefs, err := t.listRefs(ctx, resource.Destination, dstCred)
+	if err != nil {
+		return failed(fmt.Errorf("check destination: %w", err))
+	}
+	dstRef := findRef(dstRefs, fullRef)
+	action, err := airtransport.Plan(resource.PushMode, dstRef != nil, func() (bool, error) {
+		logger.Debug("comparing ref targets", "src_hash", srcRef.Hash().String(), "dst_hash", dstRef.Hash().String())
+		return srcRef.Hash() == dstRef.Hash(), nil
+	})
+	if err != nil {
+		return failed(fmt.Errorf("compare with source: %w", err))
+	}
+	if action.Writes() {
+		artifact := domain.ArtifactRef{Type: domain.ResourceTypeGit, Repository: resource.Source.Repository, Version: ref, Digest: commit.String()}
+		if err := opts.ScanArtifact(ctx, artifact); err != nil {
+			return failed(err)
+		}
+	}
+	if vr, ops, done := airtransport.Settle(action, opts.DryRun, ref, logger, op); done {
+		return vr, ops
 	}
 
-	if exists && resource.PushMode == domain.PushModeSkip {
-		logger.Info("ref already exists at destination, skipping")
-		return domain.VersionResult{Version: ref, Status: domain.SyncStatusSkipped, Message: "already exists"},
-			[]domain.OperationRecord{op(domain.OpSkip, "already exists")}
-	}
-
-	srcAuth, err := credToTransportAuth(srcCred)
+	srcAuth, err := credToTransportAuth(srcCred, resource.Source.Repository)
 	if err != nil {
 		return domain.VersionResult{Version: ref, Status: domain.SyncStatusFailed, Error: fmt.Errorf("build source auth: %w", err)},
 			[]domain.OperationRecord{op(domain.OpFail, "build source auth: "+err.Error())}
 	}
-	dstAuth, err := credToTransportAuth(dstCred)
+	dstAuth, err := credToTransportAuth(dstCred, resource.Destination.Repository)
 	if err != nil {
 		return domain.VersionResult{Version: ref, Status: domain.SyncStatusFailed, Error: fmt.Errorf("build destination auth: %w", err)},
 			[]domain.OperationRecord{op(domain.OpFail, "build destination auth: "+err.Error())}
@@ -242,13 +285,20 @@ func (t *Transporter) syncRef(ctx context.Context, run *syncRun, resource domain
 			[]domain.OperationRecord{op(domain.OpFail, "fetch source: "+fetchErr.Error())}
 	}
 
-	// Push the ref to the target remote.
+	if err := pinRef(repo, srcRef, logger); err != nil {
+		return domain.VersionResult{Version: ref, Status: domain.SyncStatusFailed, Error: err, Message: err.Error()},
+			[]domain.OperationRecord{op(domain.OpPull, "fetched from source"), op(domain.OpFail, err.Error())}
+	}
+
+	// Push the ref to the target remote. Replacing an existing ref, whether
+	// forced or updated because it moved at the source, must be forced: the
+	// source may have been rewritten, and git never moves a tag otherwise.
 	logger.Info("pushing ref to destination")
 	pushOpts := &gogit.PushOptions{
 		RemoteName: "target",
 		RefSpecs:   []config.RefSpec{config.RefSpec(fmt.Sprintf("%s:%s", fullRef, fullRef))},
 		Auth:       dstAuth,
-		Force:      resource.PushMode == domain.PushModeForce,
+		Force:      action.Replaces(),
 	}
 
 	// An unchanged ref is not a failure: the destination already holds it.
@@ -267,18 +317,33 @@ func (t *Transporter) syncRef(ctx context.Context, run *syncRun, resource domain
 
 	logger.Info("ref synced successfully")
 
-	ops = []domain.OperationRecord{op(domain.OpPull, "fetched from source")}
-	if exists && resource.PushMode == domain.PushModeForce {
-		ops = append(ops, op(domain.OpOverwrite, "force pushed (overwritten)"))
-	} else {
-		ops = append(ops, op(domain.OpPush, "pushed to destination"))
+	vr, written := airtransport.Written(action, ref, "pushed", op)
+	return vr, []domain.OperationRecord{op(domain.OpPull, "fetched from source at "+srcRef.Hash().String()), written}
+}
+
+// pinRef points the working repository's copy of the fetched ref back at the
+// object the ref was resolved to before the fetch, the one that was scanned,
+// so the push sends exactly that object even if the ref moved at the source
+// in between. A ref that moved without keeping the pinned object reachable,
+// such as a rewritten branch or a re-created tag, fails instead.
+func pinRef(repo *gogit.Repository, pinned *plumbing.Reference, logger *slog.Logger) error {
+	name, pin := pinned.Name(), pinned.Hash()
+	if fetched, err := repo.Reference(name, false); err == nil && fetched.Hash() != pin {
+		logger.Warn("ref moved at the source after it was resolved; pushing the resolved object",
+			"resolved", pin.String(), "fetched", fetched.Hash().String())
 	}
-	return domain.VersionResult{Version: ref, Status: domain.SyncStatusSynced, Message: "pushed"}, ops
+	if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, pin); err != nil {
+		return fmt.Errorf("ref %s moved at the source and %s is no longer reachable from it: %w", name, pin, err)
+	}
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(name, pin)); err != nil {
+		return fmt.Errorf("pin ref %s to %s: %w", name, pin, err)
+	}
+	return nil
 }
 
 // listRefs lists the refs of a remote without cloning it.
 func (t *Transporter) listRefs(ctx context.Context, endpoint domain.Endpoint, creds *domain.Credential) ([]*plumbing.Reference, error) {
-	auth, err := credToTransportAuth(creds)
+	auth, err := credToTransportAuth(creds, endpoint.Repository)
 	if err != nil {
 		return nil, fmt.Errorf("build auth: %w", err)
 	}
@@ -290,7 +355,9 @@ func (t *Transporter) listRefs(ctx context.Context, endpoint domain.Endpoint, cr
 
 	var refs []*plumbing.Reference
 	err = t.retry.Do(ctx, t.logger, "list refs", func() (err error) {
-		refs, err = rem.ListContext(ctx, &gogit.ListOptions{Auth: auth})
+		// Peeled entries ("refs/tags/v1^{}") name the commit of an annotated
+		// tag; their names never match a configured ref.
+		refs, err = rem.ListContext(ctx, &gogit.ListOptions{Auth: auth, PeelingOption: gogit.AppendPeeled})
 		return err
 	})
 	if errors.Is(err, transport.ErrEmptyRemoteRepository) {
@@ -346,32 +413,29 @@ func (t *Transporter) ListVersions(ctx context.Context, endpoint domain.Endpoint
 }
 
 // credToTransportAuth converts a domain Credential to a go-git transport
-// AuthMethod. It handles HTTPS basic auth, SSH key auth, and the Azure Repos
-// workaround where the username "AzureReposAuthnSucks" signals that the
-// password field contains the name of an environment variable holding the
-// Authorization header value.
-func credToTransportAuth(cred *domain.Credential) (transport.AuthMethod, error) {
+// AuthMethod for the repository at url. It handles HTTPS basic auth, SSH key
+// auth, and the Azure Repos workaround where the username
+// "AzureReposAuthnSucks" signals that the password field contains the name of
+// an environment variable holding the Authorization header.
+func credToTransportAuth(cred *domain.Credential, url string) (transport.AuthMethod, error) {
 	if cred == nil {
 		return nil, nil
 	}
 
-	// SSH key authentication.
+	// SSH key authentication. go-git ignores the user in the URL once an auth
+	// method is set, so the login user is chosen here.
 	if cred.SSHKeyPath != "" {
-		keys, err := gitssh.NewPublicKeysFromFile("git", cred.SSHKeyPath, "")
+		keys, err := gitssh.NewPublicKeysFromFile(sshUser(url, cred), cred.SSHKeyPath, "")
 		if err != nil {
 			return nil, fmt.Errorf("load SSH key from %q: %w", cred.SSHKeyPath, err)
 		}
 		return keys, nil
 	}
 
-	// Azure Repos workaround: the Password field is an environment variable
-	// name that contains the actual auth token / header value.
+	// Azure Repos workaround: the Password field names an environment
+	// variable that holds the Authorization header.
 	if cred.Username == azureReposAuthSentinel {
-		envVal := os.Getenv(cred.Password)
-		return &http.BasicAuth{
-			Username: cred.Username,
-			Password: envVal,
-		}, nil
+		return azureReposAuth(cred.Password)
 	}
 
 	// Standard HTTPS basic auth.

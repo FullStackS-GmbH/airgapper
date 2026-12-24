@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	gosync "sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -155,32 +156,30 @@ func (e *Engine) processResource(ctx context.Context, res domain.Resource, opts 
 	expandedRes := res
 	expandedRes.Versions = expandedVersions
 
-	// Run scanner if configured.
-	var scan scanOutcome
+	// The transporter runs the scanner itself, once it has decided to write a
+	// version and pinned it to the content it will copy; see scanGate.
+	resOpts := opts
+	var gate *scanGate
 	if res.ScannerRef != "" {
-		scan, err = e.scanVersions(ctx, expandedRes, rLogger)
-		if err != nil {
-			return nil, err
+		s, ok := e.scanners[res.ScannerRef]
+		if !ok {
+			return nil, fmt.Errorf("scanner %q not found", res.ScannerRef)
 		}
-		expandedRes.Versions = scan.passed
+		gate = &scanGate{scanner: s, name: res.ScannerRef, logger: rLogger, passed: map[string]bool{}}
+		resOpts.Scan = gate.scan
 	}
 
 	// Delegate the actual sync to the transporter.
-	result, err := t.Sync(ctx, expandedRes, opts)
+	result, err := t.Sync(ctx, expandedRes, resOpts)
 	if err != nil {
 		return nil, fmt.Errorf("resource %s %s: sync: %w", res.Type, res.Source, err)
 	}
+	if gate != nil {
+		gate.enforce(result)
+	}
 
-	// Report scanner rejections alongside the sync outcome so they are counted
-	// rather than quietly missing from the totals.
-	result.Failed = append(result.Failed, scan.rejected...)
-
-	// Prepend read and scan operations, in the order they happened.
-	ops := make([]domain.OperationRecord, 0, len(readOps)+len(scan.ops)+len(result.Operations))
-	ops = append(ops, readOps...)
-	ops = append(ops, scan.ops...)
-	ops = append(ops, result.Operations...)
-	result.Operations = ops
+	// Prepend the read operations, in the order they happened.
+	result.Operations = append(readOps, result.Operations...)
 
 	return result, nil
 }
@@ -188,25 +187,37 @@ func (e *Engine) processResource(ctx context.Context, res domain.Resource, opts 
 // expandVersions resolves version patterns (regex patterns) into concrete
 // version strings by listing available versions and filtering with pattern
 // matching. It also returns operation records for each ListVersions call.
+//
+// The result holds every version once, in the order first seen: a literal
+// that a pattern also matches, or two overlapping patterns, would otherwise
+// sync, scan and count the same version twice. A pattern entry that names a
+// listed version verbatim selects that version (see pattern.Expand). A
+// pattern matching nothing is logged as a warning and noted in its read
+// operation; it is not an error, as a pattern may legitimately match nothing
+// yet.
 func (e *Engine) expandVersions(ctx context.Context, t domain.Transporter, res domain.Resource, opts domain.SyncOptions, logger *slog.Logger) ([]string, []domain.OperationRecord, error) {
 	var expanded []string
 	var ops []domain.OperationRecord
+	seen := make(map[string]bool, len(res.Versions))
+	add := func(versions ...string) {
+		for _, v := range versions {
+			if !seen[v] {
+				seen[v] = true
+				expanded = append(expanded, v)
+			}
+		}
+	}
 
 	for _, version := range res.Versions {
 		if !pattern.IsPattern(version) {
 			// Literal version, use as-is.
-			expanded = append(expanded, version)
+			add(version)
 			continue
 		}
 
-		// Version is a pattern; list available versions and filter.
-		// Same lookup as the transporters: by reference, else by registry host
-		// (git has no registry, so its repository URL is the key).
-		host := res.Source.Registry
-		if host == "" {
-			host = res.Source.Repository
-		}
-		creds, err := registry.ResolveCredentials(res.SourceCredentialsRef, host, credentialTypeForResource(res.Type), opts.Credentials)
+		// Version is a pattern; list available versions and filter, with the
+		// same credential lookup as the transporters.
+		creds, err := registry.ResolveCredentials(res.SourceCredentialsRef, sourceCredentialHost(res), credentialTypeForResource(res.Type), opts.Credentials)
 		if err != nil {
 			return nil, nil, fmt.Errorf("resolve source credentials for pattern expansion: %w", err)
 		}
@@ -216,30 +227,57 @@ func (e *Engine) expandVersions(ctx context.Context, t domain.Transporter, res d
 			return nil, nil, fmt.Errorf("list versions for pattern %q: %w", version, err)
 		}
 
+		matched, err := pattern.Expand(version, available)
+		if err != nil {
+			return nil, nil, fmt.Errorf("match pattern %q: %w", version, err)
+		}
+
 		// Record the read operation.
 		ops = append(ops, domain.OperationRecord{
 			ResourceType: res.Type,
 			Operation:    domain.OpRead,
 			Source:       res.Source.String(),
 			Destination:  res.Destination.String(),
-			Message:      fmt.Sprintf("listed %d versions from source for pattern %q", len(available), version),
+			Message:      fmt.Sprintf("listed %d versions from source for pattern %q, %s", len(available), version, matchedCount(len(matched))),
 		})
 
-		matched, err := pattern.Match(version, available)
-		if err != nil {
-			return nil, nil, fmt.Errorf("match pattern %q: %w", version, err)
+		if len(matched) == 0 {
+			logger.Warn("pattern matched no versions at the source",
+				slog.String("pattern", version),
+				slog.Int("available", len(available)),
+			)
+		} else {
+			logger.Debug("pattern matched",
+				slog.String("pattern", version),
+				slog.Int("count", len(matched)),
+				slog.Any("matched", matched),
+			)
 		}
 
-		logger.Debug("pattern matched",
-			slog.String("pattern", version),
-			slog.Int("count", len(matched)),
-			slog.Any("matched", matched),
-		)
-
-		expanded = append(expanded, matched...)
+		add(matched...)
 	}
 
 	return expanded, ops, nil
+}
+
+// matchedCount describes how many versions a pattern matched.
+func matchedCount(n int) string {
+	if n == 0 {
+		return "none matched"
+	}
+	return fmt.Sprintf("%d matched", n)
+}
+
+// sourceCredentialHost returns the host-based credential lookup key for a
+// resource's source, the same key its transporter uses: the registry for
+// images and Helm charts (empty for Docker Hub short names such as "ubuntu",
+// which the lookup maps to docker.io), and the repository URL for Git, which
+// has no registry.
+func sourceCredentialHost(res domain.Resource) string {
+	if res.Source.Registry == "" && res.Type == domain.ResourceTypeGit {
+		return res.Source.Repository
+	}
+	return res.Source.Registry
 }
 
 func credentialTypeForResource(resourceType domain.ResourceType) domain.CredentialType {
@@ -257,22 +295,6 @@ func credentialTypeForResource(resourceType domain.ResourceType) domain.Credenti
 	}
 }
 
-// scanOutcome separates the versions a scanner cleared from those it did not.
-type scanOutcome struct {
-	// passed lists the versions that may proceed to sync.
-	passed []string
-
-	// rejected reports every version held back, whether the scanner failed the
-	// artifact or could not run at all. These are surfaced as failures: a
-	// version that silently disappears from the totals is indistinguishable
-	// from one that was never configured, and for an air-gapped mirror that
-	// means a missing image nobody noticed until a pod fails to start.
-	rejected []domain.VersionResult
-
-	// ops records the rejections for the operation log.
-	ops []domain.OperationRecord
-}
-
 // maxLoggedScannerOutput bounds how much scanner stderr one log line carries.
 const maxLoggedScannerOutput = 2048
 
@@ -284,78 +306,79 @@ func truncate(s string, n int) string {
 	return s[:n] + "...(truncated)"
 }
 
-// scanVersions runs the configured scanner against each version of the
-// resource. If the scanner cannot be found, an error is returned.
-func (e *Engine) scanVersions(ctx context.Context, res domain.Resource, logger *slog.Logger) (scanOutcome, error) {
-	s, ok := e.scanners[res.ScannerRef]
-	if !ok {
-		return scanOutcome{}, fmt.Errorf("scanner %q not found", res.ScannerRef)
+// scanGate runs a resource's scanner for its transporter, as the
+// domain.ScanFunc in SyncOptions.Scan, and remembers which versions passed.
+//
+// Transporters scan only the versions they are about to write, pinned to the
+// content they then copy, so an already-mirrored version is never re-scanned
+// and a tag that moves after the scan cannot smuggle unscanned content in.
+type scanGate struct {
+	scanner domain.Scanner
+	name    string
+	logger  *slog.Logger
+
+	mu     gosync.Mutex
+	passed map[string]bool
+}
+
+// scan runs the scanner on one artifact. It returns nil when the scan passed,
+// an error wrapping domain.ErrScanFailed when the scanner rejected the
+// artifact, and any other error when the scanner could not run at all; the
+// transporter reports either error as the version's failure.
+func (g *scanGate) scan(ctx context.Context, artifact domain.ArtifactRef) error {
+	logger := g.logger.With(
+		slog.String("scanner", g.name),
+		slog.String("version", artifact.Version),
+		slog.String("digest", artifact.Digest),
+	)
+
+	result, err := g.scanner.Scan(ctx, artifact)
+	if err != nil {
+		logger.Error("scanner execution error", slog.String("error", err.Error()))
+		return fmt.Errorf("scanner %q could not run: %w", g.name, err)
 	}
 
-	var out scanOutcome
+	if result.ErrorOutput != "" {
+		logger.Debug("scanner stderr", slog.String("stderr", truncate(result.ErrorOutput, maxLoggedScannerOutput)))
+	}
 
-	reject := func(version, message string, err error) {
-		out.rejected = append(out.rejected, domain.VersionResult{
-			Version: version,
-			Status:  domain.SyncStatusFailed,
-			Error:   err,
-			Message: message,
-		})
-		out.ops = append(out.ops, domain.OperationRecord{
-			ResourceType: res.Type,
+	if !result.Passed {
+		logger.Warn("scan failed, holding back version", slog.Int("exit_code", result.ExitCode))
+		return fmt.Errorf("scanner %q rejected the artifact (exit code %d): %w", g.name, result.ExitCode, domain.ErrScanFailed)
+	}
+
+	logger.Debug("scan passed")
+	g.mu.Lock()
+	g.passed[artifact.Version] = true
+	g.mu.Unlock()
+	return nil
+}
+
+// enforce turns every version the transporter reports as written without a
+// passing scan into a failure. Transporters scan before they write, so this
+// only fires for one that ignored SyncOptions.Scan; the run must then fail
+// loudly rather than report unscanned content as synced.
+func (g *scanGate) enforce(result *domain.SyncResult) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	synced := result.Synced[:0:0]
+	for _, vr := range result.Synced {
+		if g.passed[vr.Version] {
+			synced = append(synced, vr)
+			continue
+		}
+		err := fmt.Errorf("version was written without a passing scan by %q: %w", g.name, domain.ErrScanFailed)
+		g.logger.Error("unscanned version written", slog.String("scanner", g.name), slog.String("version", vr.Version))
+		result.Failed = append(result.Failed, domain.VersionResult{Version: vr.Version, Status: domain.SyncStatusFailed, Error: err, Message: err.Error()})
+		result.Operations = append(result.Operations, domain.OperationRecord{
+			ResourceType: result.Resource.Type,
 			Operation:    domain.OpFail,
-			Source:       res.Source.String(),
-			Destination:  res.Destination.String(),
-			Version:      version,
-			Message:      message,
+			Source:       result.Resource.Source.String(),
+			Destination:  result.Resource.Destination.String(),
+			Version:      vr.Version,
+			Message:      err.Error(),
 		})
 	}
-
-	for _, version := range res.Versions {
-		artifact := domain.ArtifactRef{
-			Type:       res.Type,
-			Registry:   res.Source.Registry,
-			Repository: res.Source.Repository,
-			Version:    version,
-		}
-
-		result, err := s.Scan(ctx, artifact)
-		if err != nil {
-			logger.Error("scanner execution error",
-				slog.String("scanner", res.ScannerRef),
-				slog.String("version", version),
-				slog.String("error", err.Error()),
-			)
-			reject(version, fmt.Sprintf("scanner %q could not run: %s", res.ScannerRef, err), err)
-			continue
-		}
-
-		if result.ErrorOutput != "" {
-			logger.Debug("scanner stderr",
-				slog.String("scanner", res.ScannerRef),
-				slog.String("version", version),
-				slog.String("stderr", truncate(result.ErrorOutput, maxLoggedScannerOutput)),
-			)
-		}
-
-		if !result.Passed {
-			logger.Warn("scan failed, holding back version",
-				slog.String("scanner", res.ScannerRef),
-				slog.String("version", version),
-				slog.Int("exit_code", result.ExitCode),
-			)
-			reject(version,
-				fmt.Sprintf("scanner %q rejected the artifact (exit code %d)", res.ScannerRef, result.ExitCode),
-				domain.ErrScanFailed)
-			continue
-		}
-
-		logger.Debug("scan passed",
-			slog.String("scanner", res.ScannerRef),
-			slog.String("version", version),
-		)
-		out.passed = append(out.passed, version)
-	}
-
-	return out, nil
+	result.Synced = synced
 }

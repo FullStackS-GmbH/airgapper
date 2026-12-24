@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -74,10 +75,11 @@ func (cs *CommandScanner) Name() string {
 // It substitutes placeholders in the command template, runs the command with
 // a timeout context, and returns a ScanResult based on the process exit code.
 //
-// If the command binary cannot be found or another execution error occurs (not
-// an exit code mismatch), Scan returns a Go error. If the command runs but
-// exits with an unexpected code, Scan returns a ScanResult with Passed=false
-// and a nil error.
+// Scan returns a Go error, and does not report a failed scan, when the command
+// cannot be run at all: a placeholder value is unsafe to substitute (see
+// ErrUnsafeValue), the binary cannot be found, or the timeout or ctx ended the
+// run. If the command runs but exits with an unexpected code, Scan returns a
+// ScanResult with Passed=false and a nil error.
 func (cs *CommandScanner) Scan(ctx context.Context, artifact domain.ArtifactRef) (*domain.ScanResult, error) {
 	// Split the template into arguments first, honoring quotes so a configured
 	// command like `trivy image "{source}"` survives spaces in a quoted arg.
@@ -88,7 +90,17 @@ func (cs *CommandScanner) Scan(ctx context.Context, artifact domain.ArtifactRef)
 	if len(args) == 0 {
 		return nil, fmt.Errorf("scanner %q: empty command", cs.name)
 	}
-	replacer := cs.replacer(artifact)
+	values := placeholderValues(artifact)
+	if err := cs.checkValues(values); err != nil {
+		return nil, err
+	}
+	pairs := make([]string, 0, 2*len(values))
+	env := os.Environ()
+	for _, v := range values {
+		pairs = append(pairs, v.placeholder, v.value)
+		env = append(env, v.env+"="+v.value)
+	}
+	replacer := strings.NewReplacer(pairs...)
 	for i, a := range args {
 		args[i] = replacer.Replace(a)
 	}
@@ -97,14 +109,31 @@ func (cs *CommandScanner) Scan(ctx context.Context, artifact domain.ArtifactRef)
 	cmdCtx, cancel := context.WithTimeout(ctx, cs.timeout)
 	defer cancel()
 
-	// Build and execute the command.
+	// Build and execute the command. The scanner runs in its own process group
+	// where the platform has them, and the whole group is killed when cmdCtx
+	// ends, so a wrapper script's children cannot outlive the timeout.
+	// WaitDelay bounds the wait for output pipes a surviving child still holds.
 	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
+	cmd.Env = env
+	cmd.WaitDelay = waitDelay
+	killProcessGroupOnCancel(cmd)
 
 	stdout, stderr := &cappedBuffer{max: maxCapturedOutput}, &cappedBuffer{max: maxCapturedOutput}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	err := cmd.Run()
+	if err != nil && cmdCtx.Err() != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("scanner %q: interrupted: %w", cs.name, ctxErr)
+		}
+		return nil, fmt.Errorf("scanner %q: timed out after %s: %w", cs.name, cs.timeout, cmdCtx.Err())
+	}
+	// The scanner exited with success, but a process it started kept the output
+	// pipes open past WaitDelay; the verdict is the exit code all the same.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
 
 	// Determine the exit code.
 	exitCode := 0
@@ -129,6 +158,10 @@ func (cs *CommandScanner) Scan(ctx context.Context, artifact domain.ArtifactRef)
 	return result, nil
 }
 
+// waitDelay is how long Scan waits for the output pipes to close once the
+// scanner exited or was killed.
+const waitDelay = 5 * time.Second
+
 // maxCapturedOutput caps how much of each output stream is kept in memory.
 const maxCapturedOutput = 64 << 10
 
@@ -152,15 +185,66 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 
 func (b *cappedBuffer) String() string { return b.buf.String() }
 
-// replacer maps placeholders to values from the artifact reference.
-func (cs *CommandScanner) replacer(artifact domain.ArtifactRef) *strings.Replacer {
-	return strings.NewReplacer(
-		"{registry}", artifact.Registry,
-		"{repository}", artifact.Repository,
-		"{tag}", artifact.Version,
-		"{source}", artifact.FullRef(),
-		"{type}", artifact.Type.String(),
-	)
+// ErrUnsafeValue reports a placeholder value that Scan refuses to substitute
+// into the command.
+var ErrUnsafeValue = errors.New("unsafe placeholder value")
+
+// placeholderValue is one placeholder of the command template, its value for
+// the artifact, and the environment variable that also carries the value.
+type placeholderValue struct {
+	placeholder string
+	env         string
+	value       string
+}
+
+// placeholderValues returns the placeholders and their values for artifact.
+func placeholderValues(artifact domain.ArtifactRef) []placeholderValue {
+	return []placeholderValue{
+		{placeholder: "{registry}", env: "AIRGAPPER_SCAN_REGISTRY", value: artifact.Registry},
+		{placeholder: "{repository}", env: "AIRGAPPER_SCAN_REPOSITORY", value: artifact.Repository},
+		{placeholder: "{tag}", env: "AIRGAPPER_SCAN_TAG", value: artifact.Version},
+		{placeholder: "{source}", env: "AIRGAPPER_SCAN_SOURCE", value: artifact.FullRef()},
+		{placeholder: "{digest}", env: "AIRGAPPER_SCAN_DIGEST", value: artifact.Digest},
+		{placeholder: "{type}", env: "AIRGAPPER_SCAN_TYPE", value: artifact.Type.String()},
+	}
+}
+
+// checkValues rejects the value of every placeholder used in the command that
+// is unsafe to substitute. Versions come from remote listings: a git ref may
+// legally hold "$(...)", ";" or a backtick, which a template such as
+// `sh -c "scan {tag}"` would execute, and a leading "-" turns a value into an
+// option. The error names the placeholder but not the untrusted value.
+func (cs *CommandScanner) checkValues(values []placeholderValue) error {
+	for _, v := range values {
+		if strings.Contains(cs.command, v.placeholder) && !safeValue(v.value) {
+			return fmt.Errorf("scanner %q: value of %s may only contain letters, digits and . _ / + @ : %% ~ = , - and must not start with -; "+
+				"use the environment variable %s instead: %w", cs.name, v.placeholder, v.env, ErrUnsafeValue)
+		}
+	}
+	return nil
+}
+
+// safeValue reports whether s consists only of ASCII letters, digits and
+// . _ / + @ : % ~ = , - and does not start with "-". None of these characters
+// can run code or end a word in a POSIX shell (or zsh); they keep URL-encoded
+// paths (Azure DevOps "My%20Project"), Bitbucket user repositories ("~user")
+// and query-like values usable. Deliberately excluded: "#", which at the start
+// of a word comments out the rest of the command (dropping a scanner's
+// "--exit-code 1"), and parentheses, which zsh glob qualifiers such as
+// ".(e:cmd:)" turn into code execution.
+func safeValue(s string) bool {
+	if strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("._/+@:%~=,-", r):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // splitArgs splits a command string into arguments, honoring single and double

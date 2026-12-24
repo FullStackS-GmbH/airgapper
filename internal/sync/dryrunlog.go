@@ -40,12 +40,7 @@ func WriteDryRunLog(path string, results []domain.SyncResult, summary Summary) (
 
 		fmt.Fprintf(&b, "[%s] %s -> %s\n", result.Resource.Type, source, dest)
 
-		all := make([]domain.VersionResult, 0, result.TotalCount())
-		all = append(all, result.Synced...)
-		all = append(all, result.Skipped...)
-		all = append(all, result.Failed...)
-
-		for _, vr := range all {
+		for _, vr := range result.VersionResults() {
 			b.WriteString("  " + FormatResult(result.Resource.Type, source, dest, vr) + "\n")
 		}
 		b.WriteString("\n")

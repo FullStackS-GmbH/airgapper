@@ -18,33 +18,24 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
-            - name: config-volume
-              mountPath: /mnt/config/config.yaml
-              subPath: config.yaml
-            - name: secrets-git
-              mountPath: /mnt/creds/git.yaml
-              subPath: git.yaml
-            - name: secrets-image
-              mountPath: /mnt/creds/image.yaml
-              subPath: image.yaml
-            - name: secrets-helm
-              mountPath: /mnt/creds/helm.yaml
-              subPath: helm.yaml
+            # Mount whole folders: the files keep the ConfigMap/Secret key names.
+            - name: config
+              mountPath: /mnt/config
+              readOnly: true
+            - name: credentials
+              mountPath: /mnt/creds
+              readOnly: true
       restartPolicy: Never
       securityContext:
-        runAsUser: 65534
-        runAsGroup: 65534
-        fsGroup: 65534
+        # UID of the image's "airgapper" user (HOME=/home/airgapper).
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       volumes:
-        - name: config-volume
+        - name: config
           configMap:
             name: airgapper-config
-        - name: secrets-git
+        - name: credentials
           secret:
-            secretName: airgapper-secrets-git
-        - name: secrets-image
-          secret:
-            secretName: airgapper-secrets-image
-        - name: secrets-helm
-          secret:
-            secretName: airgapper-secrets-helm
+            secretName: airgapper-credentials
+            defaultMode: 0440

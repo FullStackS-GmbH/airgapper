@@ -25,19 +25,22 @@ type ResourceReport struct {
 	Versions    []VersionReport `json:"versions"`
 }
 
-// VersionReport is the outcome for one tag, chart version or ref.
+// VersionReport is the outcome for one tag, chart version or ref. Status is
+// one of synced, skipped, unchanged or failed.
 type VersionReport struct {
 	Version string `json:"version"`
 	Status  string `json:"status"`
 	Message string `json:"message,omitempty"`
 }
 
-// SummaryReport holds the totals of a run.
+// SummaryReport holds the totals of a run. Versions is the sum of the
+// outcome counts.
 type SummaryReport struct {
 	Resources int `json:"resources"`
 	Versions  int `json:"versions"`
 	Synced    int `json:"synced"`
 	Skipped   int `json:"skipped"`
+	Unchanged int `json:"unchanged"`
 	Failed    int `json:"failed"`
 }
 
@@ -52,6 +55,7 @@ func BuildReport(results []domain.SyncResult) Report {
 			Versions:  summary.TotalVersions,
 			Synced:    summary.Synced,
 			Skipped:   summary.Skipped,
+			Unchanged: summary.Unchanged,
 			Failed:    summary.Failed,
 		},
 	}
@@ -63,18 +67,16 @@ func BuildReport(results []domain.SyncResult) Report {
 			Destination: redact.URLCredentials(r.Resource.Destination.String()),
 			Versions:    make([]VersionReport, 0, r.TotalCount()),
 		}
-		for _, group := range [][]domain.VersionResult{r.Synced, r.Skipped, r.Failed} {
-			for _, vr := range group {
-				message := vr.Message
-				if message == "" && vr.Error != nil {
-					message = vr.Error.Error()
-				}
-				rr.Versions = append(rr.Versions, VersionReport{
-					Version: vr.Version,
-					Status:  vr.Status.String(),
-					Message: redact.URLCredentials(message),
-				})
+		for _, vr := range r.VersionResults() {
+			message := vr.Message
+			if message == "" && vr.Error != nil {
+				message = vr.Error.Error()
 			}
+			rr.Versions = append(rr.Versions, VersionReport{
+				Version: vr.Version,
+				Status:  vr.Status.String(),
+				Message: redact.URLCredentials(message),
+			})
 		}
 		report.Resources = append(report.Resources, rr)
 	}

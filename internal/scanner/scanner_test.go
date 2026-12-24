@@ -127,9 +127,8 @@ func TestCommandScanner_UntrustedValueCannotAddArguments(t *testing.T) {
 
 	s := scanner.New("printf", `printf [%s] "{tag}"`, 0, 10*time.Second)
 
-	result, err := s.Scan(context.Background(), domain.ArtifactRef{Version: `1.0" --injected "x`})
-	require.NoError(t, err)
-	assert.Equal(t, `[1.0" --injected "x]`, result.Output, "the value must stay one argument")
+	_, err := s.Scan(context.Background(), domain.ArtifactRef{Version: `1.0" --injected "x`})
+	require.ErrorIs(t, err, scanner.ErrUnsafeValue, "quotes and spaces in a value must be refused")
 }
 
 func TestCommandScanner_OutputIsCapped(t *testing.T) {

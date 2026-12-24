@@ -6,6 +6,7 @@ package pattern
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -46,6 +47,26 @@ func Match(pattern string, candidates []string) ([]string, error) {
 		if re.MatchString(c) {
 			matched = append(matched, c)
 		}
+	}
+	return matched, nil
+}
+
+// Expand returns the candidates that a pattern-classified version entry
+// selects. Git permits ref names such as "fix(ui)", "release-1.0+hotfix" or
+// "feature/c++" that contain regex metacharacters but are meant literally, so
+// an entry that appears verbatim among the candidates names exactly that
+// candidate, and only it. Otherwise the entry is a regular expression and
+// Expand behaves like Match.
+//
+// An error is returned only if the entry is neither one of the candidates nor
+// a valid regular expression.
+func Expand(entry string, candidates []string) ([]string, error) {
+	if slices.Contains(candidates, entry) {
+		return []string{entry}, nil
+	}
+	matched, err := Match(entry, candidates)
+	if err != nil {
+		return nil, fmt.Errorf("%w (and no version or ref with exactly this name exists)", err)
 	}
 	return matched, nil
 }

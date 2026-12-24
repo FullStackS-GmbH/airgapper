@@ -9,5 +9,6 @@ func newHelmCmd() *cobra.Command {
 		Short: "Helm chart operations",
 	}
 	cmd.AddCommand(newHelmImagesCmd())
-	return cmd
+	// "airgapper helm imagess" is a usage error, not help and exit 0.
+	return asGroup(cmd)
 }

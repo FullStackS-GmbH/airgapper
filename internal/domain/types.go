@@ -1,6 +1,9 @@
 package domain
 
-import "log/slog"
+import (
+	"context"
+	"log/slog"
+)
 
 // Resource represents a single artifact to synchronize, parsed from the
 // configuration file. It is the primary input to the sync engine.
@@ -27,7 +30,7 @@ type Resource struct {
 	Versions []string
 
 	// PushMode controls behaviour when the artifact already exists at the
-	// destination: skip, force, or overwrite.
+	// destination: skip, force (alias overwrite), or update.
 	PushMode PushMode
 
 	// ScannerRef is the optional name of a scanner to run before syncing.
@@ -111,6 +114,19 @@ type SyncOptions struct {
 
 	// Logger is the structured logger for the current sync run.
 	Logger *slog.Logger
+
+	// Scan, when set, vets each artifact before it is written; see ScanFunc.
+	// The sync engine sets it for resources that reference a scanner.
+	Scan ScanFunc
+}
+
+// ScanArtifact runs the Scan hook on artifact and returns its verdict. Without
+// a hook every artifact passes.
+func (o SyncOptions) ScanArtifact(ctx context.Context, artifact ArtifactRef) error {
+	if o.Scan == nil {
+		return nil
+	}
+	return o.Scan(ctx, artifact)
 }
 
 // SyncResult reports the outcome of syncing a single resource across all its
@@ -125,6 +141,10 @@ type SyncResult struct {
 	// Skipped contains versions that were skipped (already present or dry-run).
 	Skipped []VersionResult
 
+	// Unchanged contains versions whose destination content already matched
+	// the source, so nothing was written (push_mode update).
+	Unchanged []VersionResult
+
 	// Failed contains versions that failed to sync.
 	Failed []VersionResult
 
@@ -134,7 +154,17 @@ type SyncResult struct {
 
 // TotalCount returns the total number of versions processed.
 func (sr *SyncResult) TotalCount() int {
-	return len(sr.Synced) + len(sr.Skipped) + len(sr.Failed)
+	return len(sr.Synced) + len(sr.Skipped) + len(sr.Unchanged) + len(sr.Failed)
+}
+
+// VersionResults returns every version result in reporting order: synced,
+// skipped, unchanged, then failed.
+func (sr *SyncResult) VersionResults() []VersionResult {
+	all := make([]VersionResult, 0, sr.TotalCount())
+	all = append(all, sr.Synced...)
+	all = append(all, sr.Skipped...)
+	all = append(all, sr.Unchanged...)
+	return append(all, sr.Failed...)
 }
 
 // HasFailures returns true if any version failed to sync.
@@ -147,7 +177,7 @@ type VersionResult struct {
 	// Version is the tag, chart version, or git ref that was processed.
 	Version string
 
-	// Status is the outcome: synced, skipped, or failed.
+	// Status is the outcome: synced, skipped, unchanged, or failed.
 	Status SyncStatus
 
 	// Error is non-nil only when Status is SyncStatusFailed.
@@ -171,15 +201,27 @@ type ArtifactRef struct {
 
 	// Version is the specific tag, chart version, or git ref.
 	Version string
+
+	// Digest pins Version to the exact content that is about to be copied:
+	// the manifest digest of an image or OCI chart ("sha256:..."), the
+	// SHA-256 of a chart archive from an HTTP repository ("sha256:..."), or
+	// the commit ID of a git ref. Empty when no pin is known.
+	Digest string
 }
 
-// FullRef returns the complete artifact reference string
-// (e.g. "registry.example.com/repo/image:v1.0.0").
+// FullRef returns the complete artifact reference string. A pinned artifact
+// is referenced by digest ("registry.example.com/repo/image@sha256:..."), so
+// a tool that fetches it gets exactly the content that is copied; otherwise
+// by version ("registry.example.com/repo/image:v1.0.0").
 func (ar ArtifactRef) FullRef() string {
-	if ar.Registry == "" {
-		return ar.Repository + ":" + ar.Version
+	base := ar.Repository
+	if ar.Registry != "" {
+		base = ar.Registry + "/" + ar.Repository
 	}
-	return ar.Registry + "/" + ar.Repository + ":" + ar.Version
+	if ar.Digest != "" {
+		return base + "@" + ar.Digest
+	}
+	return base + ":" + ar.Version
 }
 
 // ScanResult represents the outcome of a security scan executed by an external
@@ -210,7 +252,11 @@ const (
 	OpPush OperationType = "push"
 	// OpSkip indicates a version was skipped (already exists at destination).
 	OpSkip OperationType = "skip"
-	// OpOverwrite indicates an existing artifact was overwritten (force push).
+	// OpUnchanged indicates a version was left alone because the destination
+	// already holds the same content (push_mode update).
+	OpUnchanged OperationType = "unchanged"
+	// OpOverwrite indicates an existing artifact was overwritten: by a force
+	// push, or by push_mode update because its content differed.
 	OpOverwrite OperationType = "overwrite"
 	// OpFail indicates an operation failed.
 	OpFail OperationType = "fail"

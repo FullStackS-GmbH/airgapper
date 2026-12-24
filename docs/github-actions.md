@@ -21,7 +21,7 @@ on:
 
 jobs:
   sync:
-    uses: fullstacks-gmbh/universal-airgapper/.github/workflows/universal-airgapper.yml@main
+    uses: fullstacks-gmbh/airgapper/.github/workflows/universal-airgapper.yml@main
     with:
       config-folder: ${{ github.workspace }}/configs
     secrets:
@@ -39,7 +39,7 @@ All inputs are optional and have sensible defaults.
 | `image_registry`           | string  | `ghcr.io`                    | Container registry hosting the airgapper image                   |
 | `image_name`               | string  | `fullstacks-gmbh/airgapper`  | Image name (without registry or tag)                             |
 | `image_tag`                | string  | `latest`                     | Image tag to use                                                 |
-| `image_pull_policy`        | string  | `always`                     | Image pull policy (`always`, `if-not-present`, `never`)          |
+| `image_pull_policy`        | string  | `always`                     | `docker create --pull` value: `always`, `missing`, or `never`    |
 | `config-folder`            | string  | (workspace)                  | Path to folder containing `*.config.airgapper.yaml` files        |
 | `debug`                    | string  | `""`                         | Set to `--debug` to enable debug logging                         |
 | `credentials-secret-name`  | string  | `UNIVERSAL_AIRGAPPER_CREDS`  | Legacy secret lookup when `AIRGAPPER_CREDENTIALS` is not mapped  |
@@ -49,13 +49,18 @@ All inputs are optional and have sensible defaults.
 | Secret                   | Required  | Description                                                                                             |
 | ------------------------ | --------- | ------------------------------------------------------------------------------------------------------- |
 | `GHCR_PAT`               | yes       | Personal access token with `read:packages` scope, used to pull the airgapper container image from GHCR  |
-| `AIRGAPPER_CREDENTIALS`  | no        | Full airgapper credential YAML; preferred over dynamic secret lookup                                    |
+| `AIRGAPPER_CREDENTIALS`  | yes       | Full airgapper credential YAML; the job fails without it unless the legacy secret below is inherited    |
 
 Map the repository secret containing the credential YAML to the reusable workflow's `AIRGAPPER_CREDENTIALS` secret, as shown in the examples.
 
+The workflow declares `AIRGAPPER_CREDENTIALS` as optional only for backward compatibility.
+When it is not passed, the workflow falls back to the caller's secret named by `credentials-secret-name` (default `UNIVERSAL_AIRGAPPER_CREDS`), which a reusable workflow can only see when the caller uses `secrets: inherit`.
+If neither provides a value, the job stops with `The airgapper credentials secret is empty` and exit code `2`.
+If your resources need no credentials, pass a credential YAML without entries, such as `image: []`.
+
 ## How It Works
 
-1. The job runs on `ubuntu-latest` inside the airgapper container image.
+1. The job runs on `ubuntu-24.04` inside the airgapper container image.
 2. It checks out your repository (so config files in the repo are available).
 3. It validates and lists the matching config files without printing their contents.
 4. It writes the credential secret to a permission-restricted temporary file.
@@ -68,7 +73,7 @@ Map the repository secret containing the credential YAML to the reusable workflo
 ```yaml
 jobs:
   sync:
-    uses: fullstacks-gmbh/universal-airgapper/.github/workflows/universal-airgapper.yml@main
+    uses: fullstacks-gmbh/airgapper/.github/workflows/universal-airgapper.yml@main
     secrets:
       GHCR_PAT: ${{ secrets.GHCR_PAT }}
       AIRGAPPER_CREDENTIALS: ${{ secrets.UNIVERSAL_AIRGAPPER_CREDS }}
@@ -82,7 +87,7 @@ Credentials are read from the `UNIVERSAL_AIRGAPPER_CREDS` secret.
 ```yaml
 jobs:
   sync:
-    uses: fullstacks-gmbh/universal-airgapper/.github/workflows/universal-airgapper.yml@main
+    uses: fullstacks-gmbh/airgapper/.github/workflows/universal-airgapper.yml@main
     with:
       config-folder: ${{ github.workspace }}/airgapper-configs
       debug: "--debug"
@@ -98,7 +103,7 @@ Pin to a specific release instead of `latest`:
 ```yaml
 jobs:
   sync:
-    uses: fullstacks-gmbh/universal-airgapper/.github/workflows/universal-airgapper.yml@main
+    uses: fullstacks-gmbh/airgapper/.github/workflows/universal-airgapper.yml@main
     with:
       image_tag: "1.0.0"
     secrets:
@@ -113,7 +118,7 @@ If your credential YAML is stored in a differently named secret:
 ```yaml
 jobs:
   sync:
-    uses: fullstacks-gmbh/universal-airgapper/.github/workflows/universal-airgapper.yml@main
+    uses: fullstacks-gmbh/airgapper/.github/workflows/universal-airgapper.yml@main
     secrets:
       GHCR_PAT: ${{ secrets.GHCR_PAT }}
       AIRGAPPER_CREDENTIALS: ${{ secrets.MY_AIRGAPPER_CREDS }}
@@ -163,9 +168,8 @@ Each build checks out the PR head commit and publishes three tags:
 - `pr-<number>-<full-head-commit-sha>-run-<run-id>-<attempt>` retains the identity
   of each workflow attempt, so reruns remain attributable for cleanup.
 
-For example, use `ghcr.io/fullstacks-gmbh/airgapper:pr-123` as `AIRGAPPER_IMAGE`
-in a downstream GitLab pipeline, or set `image_tag: pr-123` when using the
-reusable GitHub workflow. Images support `linux/amd64` and `linux/arm64`.
+For example, set `image_tag: pr-123` when using the reusable GitHub workflow or
+the GitLab CI component to run `ghcr.io/fullstacks-gmbh/airgapper:pr-123`. Images support `linux/amd64` and `linux/arm64`.
 Preview images are unsigned; signing remains part of the release workflow.
 PR publishing does not change version tags or `latest`.
 

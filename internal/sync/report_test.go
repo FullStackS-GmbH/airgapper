@@ -23,6 +23,9 @@ func TestBuildReport(t *testing.T) {
 		},
 		Synced:  []domain.VersionResult{{Version: "main", Status: domain.SyncStatusSynced, Message: "pushed"}},
 		Skipped: []domain.VersionResult{{Version: "v1", Status: domain.SyncStatusSkipped, Message: "already exists"}},
+		Unchanged: []domain.VersionResult{{
+			Version: "latest", Status: domain.SyncStatusUnchanged, Message: "content matches source",
+		}},
 		Failed: []domain.VersionResult{{
 			Version: "v2", Status: domain.SyncStatusFailed,
 			Error: errors.New("clone https://user:s3cret@host/org/repo.git: refused"),
@@ -31,16 +34,20 @@ func TestBuildReport(t *testing.T) {
 
 	report := sync.BuildReport(results)
 
-	assert.Equal(t, sync.SummaryReport{Resources: 1, Versions: 3, Synced: 1, Skipped: 1, Failed: 1}, report.Summary)
+	assert.Equal(t, sync.SummaryReport{Resources: 1, Versions: 4, Synced: 1, Skipped: 1, Unchanged: 1, Failed: 1}, report.Summary)
 	require.Len(t, report.Resources, 1)
 	assert.Equal(t, "git", report.Resources[0].Type)
-	assert.Equal(t, []string{"synced", "skipped", "failed"}, []string{
-		report.Resources[0].Versions[0].Status, report.Resources[0].Versions[1].Status, report.Resources[0].Versions[2].Status,
-	})
+	var statuses []string
+	for _, v := range report.Resources[0].Versions {
+		statuses = append(statuses, v.Status)
+	}
+	assert.Equal(t, []string{"synced", "skipped", "unchanged", "failed"}, statuses)
 
 	encoded, err := json.Marshal(report)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "s3cret", "URL credentials must be masked")
+	assert.Contains(t, string(encoded), `"summary":{"resources":1,"versions":4,"synced":1,"skipped":1,"unchanged":1,"failed":1}`)
+	assert.Contains(t, string(encoded), `{"version":"latest","status":"unchanged","message":"content matches source"}`)
 	assert.Contains(t, string(encoded), "https://***@host")
 }
 

@@ -269,6 +269,38 @@ func TestFormatSummary(t *testing.T) {
 	assert.Contains(t, got, "git: 2 versions")
 }
 
+func TestSummarizeCountsUnchangedSeparately(t *testing.T) {
+	t.Parallel()
+	results := []domain.SyncResult{{
+		Resource:  domain.Resource{Type: domain.ResourceTypeImage},
+		Synced:    []domain.VersionResult{{Version: "latest", Status: domain.SyncStatusSynced}},
+		Skipped:   []domain.VersionResult{{Version: "v0", Status: domain.SyncStatusSkipped}},
+		Unchanged: []domain.VersionResult{{Version: "v1", Status: domain.SyncStatusUnchanged}, {Version: "v2", Status: domain.SyncStatusUnchanged}},
+		Operations: []domain.OperationRecord{
+			{Operation: domain.OpPull}, {Operation: domain.OpOverwrite},
+			{Operation: domain.OpSkip}, {Operation: domain.OpUnchanged}, {Operation: domain.OpUnchanged},
+		},
+	}}
+
+	s := syncpkg.Summarize(results)
+
+	assert.Equal(t, 4, s.TotalVersions, "unchanged versions count towards the total")
+	assert.Equal(t, 1, s.Synced)
+	assert.Equal(t, 1, s.Skipped)
+	assert.Equal(t, 2, s.Unchanged)
+	assert.Equal(t, 0, s.Failed)
+	assert.Equal(t, syncpkg.OperationCounts{Pull: 1, Overwrite: 1, Skip: 1, Unchanged: 2}, s.Operations)
+	assert.Equal(t, 2, s.ByType[domain.ResourceTypeImage].Unchanged)
+
+	out := syncpkg.FormatSummary(s)
+	assert.Contains(t, out, "Resources: 1 | Versions: 4 | Synced: 1 | Skipped: 1 | Unchanged: 2 | Failed: 0")
+	assert.Contains(t, out, "skip=1 unchanged=2 overwrite=1")
+	assert.Contains(t, out, "  image: 4 versions (1 synced, 1 skipped, 2 unchanged, 0 failed)\n")
+
+	line := syncpkg.FormatResult(domain.ResourceTypeImage, "src/app", "dst/app", results[0].Unchanged[0])
+	assert.Equal(t, "[image] src/app:v1 -> dst/app:v1  UNCHANGED", line)
+}
+
 func TestFormatSummaryIncludesFiles(t *testing.T) {
 	t.Parallel()
 	file := domain.SyncResult{
@@ -289,18 +321,18 @@ func TestFormatSummaryIncludesFiles(t *testing.T) {
 				{Resource: domain.Resource{Type: domain.ResourceTypeGit}, Failed: []domain.VersionResult{{Status: domain.SyncStatusFailed}}},
 				file,
 			},
-			want: "Resources: 4 | Versions: 4 | Synced: 2 | Skipped: 1 | Failed: 1",
+			want: "Resources: 4 | Versions: 4 | Synced: 2 | Skipped: 1 | Unchanged: 0 | Failed: 1",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			output := syncpkg.FormatSummary(syncpkg.Summarize(tc.results))
 			assert.Contains(t, output, tc.want)
-			assert.Contains(t, output, "  file: 1 versions (1 synced, 0 skipped, 0 failed)\n")
+			assert.Contains(t, output, "  file: 1 versions (1 synced, 0 skipped, 0 unchanged, 0 failed)\n")
 			if len(tc.results) > 1 {
-				assert.Contains(t, output, "  image: 1 versions (1 synced, 0 skipped, 0 failed)\n")
-				assert.Contains(t, output, "  helm: 1 versions (0 synced, 1 skipped, 0 failed)\n")
-				assert.Contains(t, output, "  git: 1 versions (0 synced, 0 skipped, 1 failed)\n")
+				assert.Contains(t, output, "  image: 1 versions (1 synced, 0 skipped, 0 unchanged, 0 failed)\n")
+				assert.Contains(t, output, "  helm: 1 versions (0 synced, 1 skipped, 0 unchanged, 0 failed)\n")
+				assert.Contains(t, output, "  git: 1 versions (0 synced, 0 skipped, 0 unchanged, 1 failed)\n")
 			}
 		})
 	}

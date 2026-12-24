@@ -3,82 +3,32 @@ kind: ConfigMap
 metadata:
   name: airgapper-config
 data:
-  config.yaml: |
-    neuvector:
-      hostname: nv-api-ddrack-rke2.cloudstacks.eu
-      port: 443
-      verify_tls: false
-      threshold_critical: 0
-      threshold_high: 0
-      threshold_medium: 0
-      threshold_low: 0
-
+  # Each key becomes a file in the mounted folder. With --config pointing at a
+  # folder, only files named *.config.airgapper.yaml / *.config.airgapper.yml
+  # are loaded, so keep that suffix on every key.
+  sync.config.airgapper.yaml: |
     resources:
-      - type: docker
-        source: registry.lab.cloudstacks.eu/base-images/maven-graal
-        destination: registry.fullstacks.eu/ddrack/maven-graal
-        scan: true
-        tags:
-          - "v1.0.1"
-          - "v2.0.0"
-
-      - type: docker
+      - type: image
         source: ubuntu
-        destination: registry.lab.cloudstacks.eu/ddrack/ubuntu
-        scan: true
+        destination: registry.internal.corp/mirror/ubuntu
+        target_credentials_ref: internal-registry
         tags:
-          - "20.04"
           - "22.04"
-          - "latest"
-
-      - type: docker
-        source: registry.fullstacks.eu/mklug/semantic-release
-        destination: registry.lab.cloudstacks.eu/ddrack/semantic-release
-        scan: true
-        tags:
-          - "v2.27.1"
+          - "24.04"
 
       - type: helm
         source_registry: registry-1.docker.io
         source_chart: bitnamicharts/mariadb
-        destination_registry: registry.fullstacks.eu
-        destination_repo: ddrack
+        destination_registry: registry.internal.corp
+        destination_repo: charts
+        target_credentials_ref: internal-registry
         versions:
           - "20.2.1"
-          - "20.2.0"
-          - "20.1.1"
-
-      - type: helm
-        source_registry: registry.fullstacks.eu
-        source_chart: ddrack/mariadb
-        destination_registry: registry.lab.cloudstacks.eu
-        destination_repo: ddrack
-        versions:
-          - "20.2.1"
-          - "20.2.0"
-          - "20.1.1"
-
-      - type: helm
-        source_registry: neuvector.github.io/neuvector-helm
-        source_chart: core
-        destination_registry: registry.lab.cloudstacks.eu
-        destination_repo: ddrack/neuvector
-        versions:
-          - "2.7.9"
-          - "2.8.3"
 
       - type: git
-        source_repo: git@github.com:cloud-native-austria/cna-website.git
-        destination_repo: git@gitlab.com:fullstacks-gmbh/fullstacks-lab/sandboxes/ddrack/airgapper-cna-website.git
-        push_mode: skip
+        source_repo: https://github.com/org/project.git
+        destination_repo: https://git.internal.corp/mirror/project.git
+        target_credentials_ref: internal-git
         refs:
           - "main"
-          - "task/nix"
-
-      - type: git
-        source_repo: https://github.com/DrackThor/home-setup.git
-        destination_repo: https://gitlab.com/fullstacks-gmbh/fullstacks-lab/sandboxes/ddrack/airgapper-juice-shop.git
-        push_mode: skip
-        refs:
-          - "main"
-          - "v1.0.0"
+          - "v[0-9]+\\..*"

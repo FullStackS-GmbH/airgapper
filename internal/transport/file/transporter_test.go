@@ -24,11 +24,12 @@ import (
 
 func TestFileSync(t *testing.T) {
 	for _, tc := range []struct {
-		name                        string
-		exists, force, dry, badHash bool
-		headStatus, putStatus       int
-		synced, skipped, failed     int
-		gets, puts                  int
+		name                                string
+		exists, force, update, dry, badHash bool
+		headChecksum                        string // "match", "other" or "" for none
+		headStatus, putStatus               int
+		synced, skipped, unchanged, failed  int
+		gets, puts                          int
 	}{
 		{name: "copy", synced: 1, gets: 1, puts: 1},
 		{name: "skip", exists: true, skipped: 1},
@@ -39,6 +40,12 @@ func TestFileSync(t *testing.T) {
 		{name: "unauthorized", headStatus: 401, failed: 1},
 		{name: "server error", headStatus: 500, failed: 1},
 		{name: "upload error", putStatus: 403, failed: 1, gets: 1, puts: 1},
+		{name: "update missing", update: true, synced: 1, gets: 1, puts: 1},
+		{name: "update unchanged", exists: true, update: true, headChecksum: "match", unchanged: 1},
+		{name: "update changed", exists: true, update: true, headChecksum: "other", synced: 1, gets: 1, puts: 1},
+		{name: "update without destination checksum", exists: true, update: true, synced: 1, gets: 1, puts: 1},
+		{name: "dry update changed", exists: true, update: true, dry: true, headChecksum: "other", skipped: 1},
+		{name: "dry update unchanged", exists: true, update: true, dry: true, headChecksum: "match", unchanged: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMPDIR", t.TempDir())
@@ -61,6 +68,12 @@ func TestFileSync(t *testing.T) {
 				}
 				switch r.Method {
 				case http.MethodHead:
+					switch tc.headChecksum {
+					case "match":
+						w.Header().Set("X-Checksum-Sha256", strings.ToUpper(digest))
+					case "other":
+						w.Header().Set("X-Checksum-Sha256", strings.Repeat("1", 64))
+					}
 					if tc.headStatus != 0 {
 						w.WriteHeader(tc.headStatus)
 					} else if !tc.exists {
@@ -90,6 +103,9 @@ func TestFileSync(t *testing.T) {
 			if tc.force {
 				rc.PushMode = "force"
 			}
+			if tc.update {
+				rc.PushMode = "update"
+			}
 			if tc.badHash {
 				rc.SHA256 = strings.Repeat("0", 64)
 			}
@@ -107,7 +123,7 @@ func TestFileSync(t *testing.T) {
 				t.Fatal(err)
 			}
 			result := results[0]
-			if len(result.Synced) != tc.synced || len(result.Skipped) != tc.skipped || len(result.Failed) != tc.failed {
+			if len(result.Synced) != tc.synced || len(result.Skipped) != tc.skipped || len(result.Unchanged) != tc.unchanged || len(result.Failed) != tc.failed {
 				t.Fatalf("unexpected result: %+v", result)
 			}
 			if gets != tc.gets || puts != tc.puts {

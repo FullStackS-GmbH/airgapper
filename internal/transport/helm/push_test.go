@@ -86,12 +86,13 @@ func TestPushChartArtifactoryManifestCompatibility(t *testing.T) {
 				credential = &domain.Credential{Username: "svc-test", Password: "test-token"}
 			} else {
 				// Prove the existing Helm SDK reproduces the observed failure.
-				client, err := newRegistryClient(context.Background(), domain.Endpoint{}, destination)
+				client, err := newRegistryClient(context.Background(), destination, registryHost(destination.Registry), nil)
 				require.NoError(t, err)
 				_, err = client.Push(data, NormalizeOCIRef(destination.Registry, destination.Repository, "1.2.3"))
 				require.ErrorContains(t, err, "mismatch response Content-Type")
 			}
-			require.NoError(t, pushChart(context.Background(), data, destination, "1.2.3", credential))
+			sourceDigest := digest.FromString("source chart")
+			require.NoError(t, pushChart(context.Background(), data, destination, "1.2.3", credential, sourceDigest))
 			mu.Lock()
 			var directManifest ocispec.Manifest
 			decodeErr := json.Unmarshal(stored, &directManifest)
@@ -99,6 +100,8 @@ func TestPushChartArtifactoryManifestCompatibility(t *testing.T) {
 			require.NoError(t, decodeErr)
 			require.Len(t, directManifest.Layers, 1)
 			assert.Equal(t, digest.FromBytes(data), directManifest.Layers[0].Digest)
+			assert.Equal(t, sourceDigest.String(), directManifest.Annotations[sourceDigestAnnotation],
+				"the source chart digest must be recorded for push_mode update")
 
 			// Exercise the production sync path too, including the early
 			// destination check and a legacy HTTP chart download.
@@ -145,6 +148,8 @@ func TestPushChartArtifactoryManifestCompatibility(t *testing.T) {
 			assert.Equal(t, registry.ConfigMediaType, manifest.Config.MediaType)
 			require.Len(t, manifest.Layers, 1)
 			assert.Equal(t, registry.ChartLayerMediaType, manifest.Layers[0].MediaType)
+			assert.Equal(t, digest.FromBytes(data).String(), manifest.Annotations[sourceDigestAnnotation],
+				"the digest of the archive pulled from the source is recorded")
 			chart, err := helmloader.LoadArchive(bytes.NewReader(blobs[manifest.Layers[0].Digest]))
 			require.NoError(t, err)
 			assert.Equal(t, "demo", chart.Metadata.Name)
@@ -188,7 +193,7 @@ func TestPushChartRetriesTransientRegistryFailures(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	destination := domain.Endpoint{Registry: server.URL, Repository: "charts/demo"}
-	require.NoError(t, pushChart(ctx, data, destination, "1.2.3", nil))
+	require.NoError(t, pushChart(ctx, data, destination, "1.2.3", nil, ""))
 	assert.True(t, tagged.Load(), "a transient registry failure must not prevent the final tag")
 }
 
@@ -208,7 +213,7 @@ func TestPushChartStopsWhenContextIsCancelled(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- pushChart(ctx, data, domain.Endpoint{Registry: server.URL, Repository: "charts/demo"}, "1.2.3", nil)
+		done <- pushChart(ctx, data, domain.Endpoint{Registry: server.URL, Repository: "charts/demo"}, "1.2.3", nil, "")
 	}()
 	select {
 	case <-started:
@@ -233,7 +238,7 @@ func TestPushChartRejectsMismatchedMetadata(t *testing.T) {
 	} {
 		t.Run(tc.repository+":"+tc.version, func(t *testing.T) {
 			t.Parallel()
-			err := pushChart(context.Background(), data, domain.Endpoint{Registry: "oci://registry.invalid", Repository: tc.repository}, tc.version, nil)
+			err := pushChart(context.Background(), data, domain.Endpoint{Registry: "oci://registry.invalid", Repository: tc.repository}, tc.version, nil, "")
 			require.ErrorContains(t, err, "must match Chart.yaml")
 		})
 	}

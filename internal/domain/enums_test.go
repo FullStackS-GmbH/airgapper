@@ -43,6 +43,8 @@ func TestParsePushMode(t *testing.T) {
 		{"force", "force", domain.PushModeForce, true},
 		{"overwrite is an alias for force", "overwrite", domain.PushModeForce, true},
 		{"case insensitive", "FORCE", domain.PushModeForce, true},
+		{"update", "update", domain.PushModeUpdate, true},
+		{"update case insensitive", " Update ", domain.PushModeUpdate, true},
 		{"whitespace trimmed", "  skip  ", domain.PushModeSkip, true},
 		{"unknown is rejected", "clobber", "", false},
 	}
@@ -67,6 +69,7 @@ func TestSyncStatus_String(t *testing.T) {
 	}{
 		{"synced", domain.SyncStatusSynced, "synced"},
 		{"skipped", domain.SyncStatusSkipped, "skipped"},
+		{"unchanged", domain.SyncStatusUnchanged, "unchanged"},
 		{"failed", domain.SyncStatusFailed, "failed"},
 	}
 

@@ -39,10 +39,10 @@ flowchart LR
         load["Load, merge and validate"]
         expand["Expand versions<br/>exact tags, regex patterns,<br/>platforms amd64, arm64, all"]
         exists{"Exists at<br/>destination?"}
-        scan["Optional scanner<br/>any external command"]
-        copy["Copy and push"]
+        scan["Optional scanner<br/>any external command,<br/>on the pinned digest"]
+        copy["Copy the pinned digest<br/>and tag it"]
         load --> expand --> exists
-        exists -- " missing, or push mode force " --> scan --> copy
+        exists -- " missing, push mode force,<br/>or update and content differs " --> scan --> copy
     end
 
     subgraph targets["Destinations"]
@@ -71,20 +71,20 @@ The table summarizes the supported artifact types.
 | Artifact         | Source                                 | Destination                            | Version selection                | Scanner        |
 | ---------------- | -------------------------------------- | -------------------------------------- | -------------------------------- | -------------- |
 | Container image  | Docker v2 registry                     | Docker v2 registry                     | Tags, regex, platforms           | Supported      |
-| Helm chart       | OCI registry or HTTP chart repository  | OCI registry or HTTP chart repository  | Versions, regex                  | Supported      |
+| Helm chart       | OCI registry or HTTP chart repository  | OCI registry                           | Versions, regex                  | Supported      |
 | Git repository   | Git host via HTTPS or SSH              | Git host via HTTPS or SSH              | Branches and tags, regex         | Supported      |
 | Generic file     | HTTP(S) URL                            | HTTP PUT repository                    | One exact URL, optional SHA-256  | Not supported  |
 
 ## Features
 
 - Sync **container images** between any Docker v2-compatible registries (Docker Hub, GHCR, Harbor, Nexus, private registries)
-- Sync **Helm charts** between OCI registries and legacy HTTP chart repositories
+- Sync **Helm charts** from OCI registries and legacy HTTP chart repositories to OCI registries
 - Sync **generic files** from exact HTTP(S) URLs into HTTP PUT repositories such as Artifactory, with optional SHA-256 verification
 - Sync **Git repositories** between any hosting services (GitHub, GitLab, Bitbucket, Azure Repos, self-hosted) via HTTPS or SSH
-- **Helm image extraction** -- render Helm charts and extract all container image references, generating a ready-to-use image sync config for air-gapped registry migration
+- **Helm image extraction** -- render Helm charts and extract all container image references, as an image list or, with `--target-registry`, a ready-to-use image sync config for air-gapped registry migration
 - **Regex patterns** for tags, chart versions, and git refs -- sync all matching versions automatically
-- **Generic command scanner** -- run any external security/compliance tool before promoting an artifact
-- **Push modes**: `skip` (default), `force`, `overwrite` -- control what happens when an artifact already exists at the destination
+- **Generic command scanner** -- run any external security/compliance tool before promoting an artifact; the scan and the copy are pinned to the same digest or commit, and versions that are already mirrored are not re-scanned
+- **Push modes**: `skip` (default), `force` (alias `overwrite`), `update` -- control what happens when an artifact already exists at the destination; `update` refreshes only artifacts whose content changed at the source, such as a moved `latest` tag or branch
 - **Dry-run mode** -- preview what would be synced without making any changes
 - **Multi-file configuration** -- split config across multiple YAML files, merged at load time
 - **Flexible credential management** -- file-based credentials, organized by type, with SSH key support
@@ -219,13 +219,13 @@ airgapper sync --config ./config.config.airgapper.yaml
 docker run --rm \
   -v $(pwd)/config.config.airgapper.yaml:/mnt/config.config.airgapper.yaml \
   ghcr.io/fullstacks-gmbh/airgapper:latest \
-  sync --config /mnt/
+  /airgapper sync --config /mnt/
 ```
 
 ## Configuration Reference
 
 Configuration files must be named `*.config.airgapper.yaml` or `*.config.airgapper.yml`.
-When a folder is provided via `--config`, all matching files are discovered and merged (resource lists are concatenated; scanner definitions are merged by name).
+When a folder is provided via `--config`, all matching files are discovered and merged (resource and scanner lists are concatenated; a scanner name defined twice is a configuration error).
 
 See [docs/configuration.md](docs/configuration.md) for the full reference.
 
@@ -238,7 +238,7 @@ resources:
   - type: image                # also accepts "docker" for backward compat
     source: registry.example.com/team/app
     destination: internal-registry.corp/mirror/app
-    push_mode: skip            # skip | force (default: skip)
+    push_mode: skip            # skip | force | update (default: skip), see Push Modes
     scanner_ref: trivy         # optional: run scanner before push
     source_credentials_ref: source-reg   # optional
     target_credentials_ref: internal-reg # optional
@@ -259,6 +259,17 @@ Sync Helm charts from OCI registries and HTTP chart repositories to an OCI
 registry. A chart repository index can list HTTP archives or OCI references,
 including digest-pinned references. When an OCI reference points to a different
 host, configure credentials for that registry host if it requires login.
+When the index lists a `digest` for a chart version, the downloaded archive must match it.
+
+How `source_registry` is classified:
+
+- `oci://host[/path]` is an OCI registry. Prefer this form for every OCI source.
+- Without `oci://`, only well-known public OCI registries (for example `registry-1.docker.io`, `ghcr.io`, `quay.io`, `registry.k8s.io`, `*.azurecr.io`, `*.pkg.dev`, `*.gcr.io`, `*.ecr.aws`) and local hosts without `http(s)://` (`localhost`, `127.*`) are OCI registries.
+- Anything else is an HTTP chart repository whose `index.yaml` is read from `<source_registry>/index.yaml` (`https://` is assumed without a scheme).
+
+`destination_registry` is always an OCI registry, so the same private host string is OCI as a destination but an HTTP chart repository as a source: use `oci://registry.corp` to pull back from a registry that airgapper pushes to.
+An `http://` destination, or a local host written without `https://`, is reached over plain HTTP; with `destination_insecure`, so is a registry that does not answer over HTTPS.
+Registry credentials are only held in memory; airgapper never runs `helm registry login` or writes to the Helm or Docker configuration.
 
 ```yaml
 resources:
@@ -268,7 +279,7 @@ resources:
     destination_registry: internal-registry.corp
     destination_repo: charts
     # destination_chart: postgresql # optional target name override
-    push_mode: skip            # skip | overwrite (default: skip)
+    push_mode: skip            # skip | force | update (default: skip), see Push Modes
     versions:
       - "16.0.0"
       - "16\\..*"             # regex: all 16.x versions
@@ -290,7 +301,7 @@ resources:
   - type: git
     source_repo: git@github.com:org/project.git
     destination_repo: git@internal-git.corp:mirror/project.git
-    push_mode: skip            # skip | push | force (default: skip)
+    push_mode: skip            # skip | force | update (default: skip), see Push Modes
     source_credentials_ref: github-ssh        # optional
     target_credentials_ref: internal-git-ssh  # optional
     refs:
@@ -329,7 +340,7 @@ Downloads spool to a private temporary file, keeping memory bounded and allowing
 Temporary files are removed after success or failure.
 PUT includes `Content-Length` and `X-Checksum-Sha256`.
 An optional `sha256` pins the expected content; a mismatch prevents upload.
-An existing destination is skipped without downloading or checking its content; use `force` (or `overwrite`) to replace it.
+An existing destination is skipped without downloading or checking its content; use `force` (or `overwrite`) to replace it, or `update` to replace it only when the `X-Checksum-Sha256` the destination reports on HEAD differs from `sha256` (`update` requires `sha256`).
 Only HEAD 404 means missing; other failed HEAD responses stop the copy.
 Dry runs only check the destination with HEAD.
 
@@ -341,15 +352,35 @@ Source redirects may use signed download URLs.
 Explicit `*_insecure` flags disable certificate verification.
 Network operations use the normal retry policy and respect `--timeout` / context cancellation.
 
+### Push Modes
+
+`push_mode` decides what happens to a version that already exists at the destination; an absent version is always copied.
+
+| Mode                        | Existing version                                                                                     |
+| --------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `skip` (default)            | Left alone and reported as `skipped`, without checking its content                                   |
+| `force` (alias `overwrite`) | Copied again on every run                                                                            |
+| `update`                    | Copied only when its content differs from the source (`updated (content differs)`), else `unchanged` |
+
+`update` compares the manifest digest of images (the per-platform images when `platforms` filters the index), the chart archive digest of Helm charts, the commit or tag object of Git refs, and the pinned `sha256` of files.
+A dry run shows `would sync`, `would update (content differs)` or `would skip (unchanged)` for each version.
+See [docs/configuration.md](docs/configuration.md#push-modes) for the details per type.
+
 ### Scanner Configuration
 
 Define external scanner commands that run before an artifact is pushed.
 The scanner is generic -- any command-line tool that returns an exit code can be used.
+The command runs directly, not through a shell; see [docs/configuration.md](docs/configuration.md#scanner-configuration) for using `sh -c`.
+
+A scanner runs only for versions that are about to be written: missing at the destination, `push_mode: force`, or `push_mode: update` with changed content.
+Versions that are skipped or unchanged are not scanned again, so a newly published CVE cannot fail a run that would not push anything.
+Each version is first resolved to a digest (a commit for Git); the scanner is told that digest and exactly that content is copied, even if the tag moves meanwhile.
+A dry run scans the versions it would write.
 
 ```yaml
 scanners:
   - name: trivy
-    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {registry}/{repository}:{tag}"
+    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {source}"
     success_code: 0            # expected exit code for "pass" (default: 0)
     timeout: 300               # max seconds (default: 300)
 
@@ -364,20 +395,28 @@ resources:
 
 **Available placeholders** in the scanner command:
 
-| Placeholder     | Description                                                     |
-| --------------- | --------------------------------------------------------------- |
-| `{registry}`    | Registry hostname (e.g., `registry-1.docker.io`)                |
-| `{repository}`  | Repository path (e.g., `library/ubuntu`)                        |
-| `{tag}`         | Tag / version / ref being synced                                |
-| `{source}`      | Full source reference (e.g., `docker.io/library/ubuntu:22.04`)  |
-| `{type}`        | Resource type (`image`, `helm`, `git`)                          |
+| Placeholder     | Description                                                                         |
+| --------------- | ----------------------------------------------------------------------------------- |
+| `{registry}`    | Registry hostname (e.g., `docker.io`)                                               |
+| `{repository}`  | Repository path (e.g., `library/ubuntu`)                                            |
+| `{tag}`         | Tag / version / ref being synced                                                    |
+| `{digest}`      | Digest that pins the version (e.g., `sha256:...`; for Git, the commit ID)           |
+| `{source}`      | Source reference pinned to the digest (e.g., `docker.io/library/ubuntu@sha256:...`) |
+| `{type}`        | Resource type (`image`, `helm`, `git`)                                              |
+
+Prefer `{source}` (or `{registry}/{repository}@{digest}`): a template built from `{tag}` still works, but it scans whatever the tag points to when the scanner runs.
+
+The command runs without a shell.
+A value containing anything but letters, digits and `. _ / + @ : % ~ = , -`, or starting with `-`, is not substituted: the version fails instead.
+Each value is also exported as `AIRGAPPER_SCAN_REGISTRY`, `AIRGAPPER_SCAN_REPOSITORY`, `AIRGAPPER_SCAN_TAG`, `AIRGAPPER_SCAN_SOURCE`, `AIRGAPPER_SCAN_DIGEST` and `AIRGAPPER_SCAN_TYPE`; use these inside a shell: `sh -c 'trivy image "$AIRGAPPER_SCAN_SOURCE"'`.
+On timeout the scanner and every process it started are killed.
 
 ### Full Example
 
 ```yaml
 scanners:
   - name: trivy
-    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {registry}/{repository}:{tag}"
+    command: "trivy image --exit-code 1 --severity HIGH,CRITICAL {source}"
     success_code: 0
     timeout: 300
 
@@ -454,7 +493,7 @@ git:
 **Credential resolution order:**
 
 1. By explicit reference (`source_credentials_ref` / `target_credentials_ref` in resource config)
-2. By hostname match (credential `name` matches the registry/host)
+2. By hostname match (credential `name` matches the registry, the URL's host with or without port, or `docker.io` for Docker Hub images; see [docs/credentials.md](docs/credentials.md#resolution-order) for the exact order)
 3. Anonymous access (no credentials found)
 
 ## CLI Reference
@@ -474,7 +513,7 @@ airgapper version         Print version, commit, and build date
 | ------------------- | ------ | --------------------------- | -------- | --------------------------------------------------------------------------------------- |
 | `--config`          | `-c`   | `AIRGAPPER_CONFIG`          | (none)   | Path to config file or folder                                                           |
 | `--credentials`     |        | `AIRGAPPER_CREDENTIALS`     | (none)   | Path to credentials file or folder                                                      |
-| `--debug`           | `-d`   | `AIRGAPPER_DEBUG`           | `false`  | Enable debug logging (JSON, DEBUG level)                                                |
+| `--debug`           | `-d`   | `AIRGAPPER_DEBUG`           | `false`  | Enable debug logging (DEBUG level, in the `--log-format` format)                        |
 | `--dry-run`         |        | `AIRGAPPER_DRY_RUN`         | `false`  | Disable all write/push operations                                                       |
 | `--log-format`      |        | `AIRGAPPER_LOG_FORMAT`      | `json`   | Log format: `json` or `text`                                                            |
 | `--dry-run-log`     |        | `AIRGAPPER_DRY_RUN_LOG`     | (auto)   | Path for the dry-run log file                                                           |
@@ -508,33 +547,103 @@ airgapper validate --config ./configs/ --credentials ./creds/ --output json
 airgapper sync --config ./configs/ --dry-run --output json | jq '.summary'
 ```
 
+Each version of a `sync` report has the status `synced`, `skipped`, `unchanged` (`push_mode: update` found the destination up to date) or `failed`, and the summary counts each:
+
+```json
+{"resources":[{"type":"image","source":"docker.io/library/nginx","destination":"registry.corp/mirror/nginx","versions":[{"version":"latest","status":"unchanged","message":"content matches source"}]}],"summary":{"resources":1,"versions":1,"synced":0,"skipped":0,"unchanged":1,"failed":0}}
+```
+
+Only `failed` versions make `sync` exit non-zero.
+
 `helm images` has its own `--output` flag (the path of the file to write) and is not affected.
 
 ### `helm images` Flags
 
-| Flag                        | Env Var                                         | Required  | Description                                                                              |
-| --------------------------- | ----------------------------------------------- | --------- | ---------------------------------------------------------------------------------------- |
-| `--output`, `-o`            | `AIRGAPPER_HELM_IMAGES_OUTPUT`                  | yes       | Path to write the generated image config YAML                                            |
-| `--target-credentials-ref`  | `AIRGAPPER_HELM_IMAGES_TARGET_CREDENTIALS_REF`  | yes       | Name of a helm credential entry whose `name` field is the destination registry hostname  |
+| Flag                        | Env Var                                         | Required  | Description                                                                                                     |
+| --------------------------  | ----------------------------------------------  | --------  | --------------------------------------------------------------------------------------------------------------  |
+| `--output`, `-o`            | `AIRGAPPER_HELM_IMAGES_OUTPUT`                  | yes       | Path to write the generated YAML                                                                                |
+| `--target-registry`         | `AIRGAPPER_HELM_IMAGES_TARGET_REGISTRY`         | no        | Destination prefix `host[:port][/path]`; when set, the output is an image sync config instead of an image list  |
+| `--target-credentials-ref`  | `AIRGAPPER_HELM_IMAGES_TARGET_CREDENTIALS_REF`  | no        | Credential name written as `target_credentials_ref` into the generated resources; never used as destination     |
 
-The command reads all `helm` resources from the config, pulls and renders each chart version with its default values, extracts every `image:` reference from the rendered manifests, and writes a ready-to-use airgapper image config YAML to `--output`.
-The output file can be fed directly to `airgapper sync` to mirror those images into an air-gapped registry.
+The command reads all `helm` resources from the config, pulls and renders each chart version with its default values, and extracts every `image:` reference from the rendered manifests.
+It only reads charts: nothing is pushed, and the target registry is never contacted.
+`--credentials` is needed only for private source charts, that is a `source_credentials_ref` or a helm credential named after the chart registry; a `source_credentials_ref` that does not resolve fails the run with exit code `2` before anything is pulled.
+The helm resources do not need a destination for extraction.
+
+The output has one of two formats:
+
+- **Image list (extraction only)**, the default.
+  It lists every image source with its tags and the chart versions that reference each tag, under the top-level key `images`.
+  It has no destination and is **not** a sync configuration: `airgapper sync` and `airgapper validate` reject it, so do not name it `*.config.airgapper.yaml` inside a config folder.
+
+  ```shell
+  airgapper helm images --config ./charts.config.airgapper.yaml --output images.yaml
+  ```
+
+  ```yaml
+  # Container images referenced by the rendered Helm charts (airgapper helm images).
+  # Extraction only: this file has no destination and is NOT an airgapper sync
+  # configuration. Re-run with --target-registry to generate image sync resources.
+  images:
+    - source: docker.io/bitnami/nginx
+      tags:
+        - tag: "1.27.3-debian-12-r0"
+          charts:
+            - bitnamicharts/nginx:18.3.5
+  ```
+
+- **Image sync configuration**, with `--target-registry`.
+  Each destination is the target registry prefix followed by the source repository path, so `docker.io/bitnami/nginx` becomes `registry.example.com/demo/bitnami/nginx`.
+  The prefix must start with a registry host that has a dot or a port (`registry.example.com`, `localhost:5000`), and it carries no scheme, tag or digest.
+  The file loads with `airgapper validate` and `airgapper sync` as it is.
+
+  ```shell
+  airgapper helm images \
+    --config ./configs/ \
+    --target-registry registry.example.com/demo \
+    --target-credentials-ref demo-harbor \
+    --output ./image-sync.config.airgapper.yaml
+  ```
+
+  ```yaml
+  # Image sync resources generated by airgapper helm images.
+  # Tags list the Helm chart versions that reference them.
+  resources:
+    - type: image
+      source: docker.io/bitnami/nginx
+      destination: registry.example.com/demo/bitnami/nginx
+      target_credentials_ref: demo-harbor
+      tags:
+        - "1.27.3-debian-12-r0" # from helm: bitnamicharts/nginx:18.3.5
+  ```
+
+`--target-credentials-ref` only names a credential: it is written as `target_credentials_ref` and is not looked up, so the credential does not have to exist when the file is generated.
+At sync time it must exist as an `image` credential; run `airgapper validate --credentials` on the generated file to check.
+Without `--target-credentials-ref`, the resources carry no `target_credentials_ref` and `sync` falls back to a credential named after the destination host, or anonymous access.
+
+**Compatibility.**
+Before, `--target-credentials-ref` was required and its value was also used as the destination prefix, with a helm credential of that name required in `--credentials`.
+`--target-credentials-ref` without `--target-registry` still works that way but is deprecated: it writes the same output, logs a deprecation warning, and no longer needs the credential.
+If the value is not a registry host, such as `demo-harbor`, the command now fails with exit code `2` instead of generating destinations that would resolve to Docker Hub.
+To migrate, pass the destination explicitly:
 
 ```shell
-airgapper helm images \
-  --config ./configs/ \
-  --credentials ./creds/ \
-  --output ./image-sync.config.airgapper.yaml \
-  --target-credentials-ref my-internal-registry
+# before (deprecated)
+airgapper helm images --config ./configs/ --credentials ./creds/ \
+  --target-credentials-ref registry.example.com --output out.config.airgapper.yaml
+# after
+airgapper helm images --config ./configs/ \
+  --target-registry registry.example.com --target-credentials-ref registry.example.com \
+  --output out.config.airgapper.yaml
 ```
 
 ### Exit Codes
 
-| Code  | Meaning                                                          |
-| ----- | ---------------------------------------------------------------- |
-| `0`   | All resources synced successfully                                |
-| `1`   | Sync completed with one or more failures                         |
-| `2`   | Usage or configuration error (also `validate` finding problems)  |
+| Code  | Meaning                                                                                                                                   |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`   | All resources synced successfully                                                                                                         |
+| `1`   | Sync completed with one or more failures                                                                                                  |
+| `2`   | Usage or configuration error (also `validate` finding problems, an unknown command such as `airgapper syncc`, or an unexpected argument)  |
 
 ### Examples
 
@@ -573,23 +682,25 @@ docker run --rm \
   -v $(pwd)/configs:/mnt/configs \
   -v $(pwd)/creds:/mnt/creds \
   ghcr.io/fullstacks-gmbh/airgapper:latest \
-  sync --config /mnt/configs/ --credentials /mnt/creds/
+  /airgapper sync --config /mnt/configs/ --credentials /mnt/creds/
 ```
 
-For Git over SSH, mount your SSH configuration:
+For Git over SSH, mount the private key and `known_hosts` into the home of the image's `airgapper` user (UID 10001, which must be able to read them), and set the git credential's `ssh_key_path` to the mounted key, for example `/home/airgapper/.ssh/id_ed25519`.
+See [docs/credentials.md](docs/credentials.md#ssh-key-configuration) for what is read from `~/.ssh`.
 
 ```shell
 docker run --rm \
-  -v $(pwd)/.ssh:/home/nonroot/.ssh:ro \
+  -v $(pwd)/.ssh:/home/airgapper/.ssh:ro \
   -v $(pwd)/configs:/mnt/configs \
   -v $(pwd)/creds:/mnt/creds \
   ghcr.io/fullstacks-gmbh/airgapper:latest \
-  sync --config /mnt/configs/ --credentials /mnt/creds/
+  /airgapper sync --config /mnt/configs/ --credentials /mnt/creds/
 ```
 
 ### Kubernetes Job
 
-Mount config via ConfigMap and credentials via Secrets.
+Mount config via ConfigMap and credentials via Secrets, each as a folder.
+Folder discovery only loads files named `*.config.airgapper.yaml` and `*.creds.airgapper.yaml`, so the ConfigMap and Secret keys must use those names.
 Example manifests are in `k8s/`.
 
 ```yaml
@@ -606,20 +717,25 @@ spec:
           command: [ "/airgapper" ]
           args: [ "sync", "--config", "/mnt/config/", "--credentials", "/mnt/creds/" ]
           volumeMounts:
-            - name: config-volume
-              mountPath: /mnt/config/config.yaml
-              subPath: config.yaml
-            - name: secrets-image
-              mountPath: /mnt/creds/image.yaml
-              subPath: image.yaml
+            - name: config         # keys such as sync.config.airgapper.yaml
+              mountPath: /mnt/config
+              readOnly: true
+            - name: credentials    # keys such as registry.creds.airgapper.yaml
+              mountPath: /mnt/creds
+              readOnly: true
       restartPolicy: Never
+      securityContext:
+        runAsUser: 10001           # the image's "airgapper" user
+        runAsGroup: 10001
+        fsGroup: 10001
       volumes:
-        - name: config-volume
+        - name: config
           configMap:
             name: airgapper-config
-        - name: secrets-image
+        - name: credentials
           secret:
-            secretName: airgapper-secrets-image
+            secretName: airgapper-credentials
+            defaultMode: 0440
 ```
 
 ### Kubernetes CronJob
@@ -658,6 +774,7 @@ jobs:
       config-folder: ${{ github.workspace }}/configs
     secrets:
       GHCR_PAT: ${{ secrets.GHCR_PAT }}
+      AIRGAPPER_CREDENTIALS: ${{ secrets.UNIVERSAL_AIRGAPPER_CREDS }}
 ```
 
 ### GitLab CI
@@ -667,7 +784,7 @@ See [docs/gitlab-ci.md](docs/gitlab-ci.md).
 
 ```yaml
 include:
-  - component: <airgapper-repo-group>/airgapper@1
+  - component: $CI_SERVER_FQDN/<group>/<project>/airgapper@1
     inputs:
       stage: run
       config-folder: ${CI_PROJECT_DIR}

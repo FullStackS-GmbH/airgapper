@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -38,21 +39,32 @@ func TestGitDryRunDestination(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var advertisement bytes.Buffer
-			advertisement.WriteString("001e# service=git-upload-pack\n0000")
-			refs := packp.NewAdvRefs()
-			if tc.refs != nil {
-				refs.References = tc.refs
+			advertise := func(refs map[string]plumbing.Hash) []byte {
+				var advertisement bytes.Buffer
+				advertisement.WriteString("001e# service=git-upload-pack\n0000")
+				adv := packp.NewAdvRefs()
+				if refs != nil {
+					adv.References = refs
+				}
+				require.NoError(t, adv.Encode(&advertisement))
+				return advertisement.Bytes()
 			}
-			require.NoError(t, refs.Encode(&advertisement))
+			// A dry run resolves the ref at the source, like a real run; the
+			// source has it, and only the destination varies.
+			source := advertise(map[string]plumbing.Hash{"refs/heads/main": plumbing.NewHash("1111111111111111111111111111111111111111")})
+			target := advertise(tc.refs)
 			var writes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					writes.Add(1)
 				}
 				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				if strings.HasPrefix(r.URL.Path, "/source.git/") {
+					_, _ = w.Write(source)
+					return
+				}
 				w.WriteHeader(tc.status)
-				_, _ = w.Write(advertisement.Bytes())
+				_, _ = w.Write(target)
 			}))
 			defer server.Close()
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))

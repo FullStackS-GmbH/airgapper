@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path"
 	"strings"
 
 	"go.podman.io/image/v5/docker/reference"
@@ -15,6 +16,7 @@ import (
 	"helm.sh/helm/v4/pkg/chart/common"
 	chartutil "helm.sh/helm/v4/pkg/chart/common/util"
 	helmloader "helm.sh/helm/v4/pkg/chart/v2/loader"
+	chartv2util "helm.sh/helm/v4/pkg/chart/v2/util"
 	"helm.sh/helm/v4/pkg/engine"
 
 	"github.com/fullstacks-gmbh/airgapper/internal/domain"
@@ -114,9 +116,22 @@ func (e *Extractor) Extract(ctx context.Context, resources []domain.Resource, cr
 				continue
 			}
 
-			vals, err := chartutil.ToRenderValues(ch, ch.Values, common.ReleaseOptions{
+			// Mirror `helm template` with no user values: drop subcharts
+			// disabled by their condition or tags and apply import-values
+			// before rendering, so disabled subcharts neither fail the
+			// version nor contribute images.
+			userVals := common.Values{}
+			if err := chartv2util.ProcessDependencies(ch, userVals); err != nil {
+				e.logger.Warn("skipping chart version: process dependencies failed", "chart", chartRef, "version", version, "error", err)
+				skipped = append(skipped, SkippedVersion{Chart: chartRef, Version: version, Reason: "process dependencies failed: " + err.Error()})
+				continue
+			}
+
+			vals, err := chartutil.ToRenderValues(ch, userVals, common.ReleaseOptions{
 				Name:      ch.Name(),
 				Namespace: "default",
+				Revision:  1,
+				IsInstall: true,
 			}, nil)
 			if err != nil {
 				e.logger.Warn("skipping chart version: render values failed", "chart", chartRef, "version", version, "error", err)
@@ -132,7 +147,10 @@ func (e *Extractor) Extract(ctx context.Context, resources []domain.Resource, cr
 			}
 
 			label := fmt.Sprintf("%s:%s", chartRef, version)
-			for _, content := range rendered {
+			for name, content := range rendered {
+				if !isRenderedManifest(name) {
+					continue
+				}
 				refs, err := ExtractImagesFromYAML(content)
 				if err != nil {
 					e.logger.Warn("chart version has malformed rendered YAML", "chart", chartRef, "version", version, "error", err)
@@ -168,6 +186,20 @@ func (e *Extractor) Extract(ctx context.Context, resources []domain.Resource, cr
 	}
 	return entries, skipped, nil
 }
+
+// isRenderedManifest reports whether a file rendered by engine.Render holds
+// Kubernetes manifests, using the rules of Helm's install and template
+// actions: NOTES.txt (of the chart or any subchart) is plain text shown to
+// the user, and partials (files whose name starts with "_") only define
+// templates. Everything else is parsed as YAML, as Helm does.
+func isRenderedManifest(name string) bool {
+	base := path.Base(name)
+	return !strings.HasSuffix(name, notesFileSuffix) && !strings.HasPrefix(base, "_")
+}
+
+// notesFileSuffix matches Helm's action package, which treats any rendered
+// file ending in NOTES.txt as release notes.
+const notesFileSuffix = "NOTES.txt"
 
 // ParseImageRef parses an image reference string into registry, repository, and
 // tag. Docker Hub short names are expanded: "nginx" → docker.io, library/nginx,
@@ -240,53 +272,4 @@ func walkYAMLNode(node *yaml.Node, images *[]string) {
 	for _, child := range node.Content {
 		walkYAMLNode(child, images)
 	}
-}
-
-// BuildOutputYAML generates a valid airgapper image config YAML from the
-// extracted image entries. Tags carry inline comments listing their source
-// Helm chart version(s). targetRegistry is the credential's Name field
-// (registry hostname); targetCredRef is the credential reference name.
-func BuildOutputYAML(entries []ImageEntry, targetRegistry, targetCredRef string) ([]byte, error) {
-	doc := &yaml.Node{Kind: yaml.DocumentNode}
-	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	doc.Content = []*yaml.Node{root}
-
-	resourcesKey := &yaml.Node{Kind: yaml.ScalarNode, Value: "resources"}
-	resourcesSeq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-	root.Content = append(root.Content, resourcesKey, resourcesSeq)
-
-	for _, entry := range entries {
-		source := entry.Registry + "/" + entry.Repository
-		destination := targetRegistry + "/" + entry.Repository
-
-		m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		appendStrPair(m, "type", "image")
-		appendStrPair(m, "source", source)
-		appendStrPair(m, "destination", destination)
-		appendStrPair(m, "target_credentials_ref", targetCredRef)
-
-		tagsKey := &yaml.Node{Kind: yaml.ScalarNode, Value: "tags"}
-		tagsSeq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		for _, te := range entry.Tags {
-			tagNode := &yaml.Node{
-				Kind:        yaml.ScalarNode,
-				Value:       te.Tag,
-				Tag:         "!!str",
-				Style:       yaml.DoubleQuotedStyle,
-				LineComment: "from helm: " + strings.Join(te.Sources, ", "),
-			}
-			tagsSeq.Content = append(tagsSeq.Content, tagNode)
-		}
-		m.Content = append(m.Content, tagsKey, tagsSeq)
-		resourcesSeq.Content = append(resourcesSeq.Content, m)
-	}
-
-	return yaml.Marshal(doc)
-}
-
-func appendStrPair(m *yaml.Node, key, value string) {
-	m.Content = append(m.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Value: key},
-		&yaml.Node{Kind: yaml.ScalarNode, Value: value},
-	)
 }

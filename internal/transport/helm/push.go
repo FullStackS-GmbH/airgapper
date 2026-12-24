@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	helmloader "helm.sh/helm/v4/pkg/chart/v2/loader"
@@ -24,7 +25,9 @@ import (
 // pushChart writes a Helm OCI manifest with an explicit mediaType. Helm 4.0.4
 // omits that field, which causes Artifactory to return the Docker schema-1
 // Content-Type on the digest GET made during Helm's subsequent Tag operation.
-func pushChart(ctx context.Context, data []byte, destination domain.Endpoint, version string, credential *domain.Credential) error {
+// A non-empty sourceDigest is recorded in the manifest annotations, see
+// sourceDigestAnnotation.
+func pushChart(ctx context.Context, data []byte, destination domain.Endpoint, version string, credential *domain.Credential, sourceDigest digest.Digest) error {
 	chart, err := helmloader.LoadArchive(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("load chart for push: %w", err)
@@ -54,6 +57,9 @@ func pushChart(ctx context.Context, data []byte, destination domain.Endpoint, ve
 			annotations[key] = value
 		}
 	}
+	if sourceDigest != "" {
+		annotations[sourceDigestAnnotation] = sourceDigest.String()
+	}
 	manifest, err := json.Marshal(ocispec.Manifest{
 		Versioned:   specs.Versioned{SchemaVersion: 2},
 		MediaType:   ocispec.MediaTypeImageManifest,
@@ -69,30 +75,21 @@ func pushChart(ctx context.Context, data []byte, destination domain.Endpoint, ve
 		return fmt.Errorf("store Helm manifest: %w", err)
 	}
 
-	host := extractHost(destination.Registry)
-	host = strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
-	repository, err := remote.NewRepository(host + "/" + destination.Repository)
+	repository, err := remote.NewRepository(extractHost(destination.Registry) + "/" + destination.Repository)
 	if err != nil {
 		return fmt.Errorf("create Helm destination: %w", err)
 	}
-	repository.PlainHTTP = needsPlainHTTP(destination.Registry)
-	client := http.DefaultClient
-	if !repository.PlainHTTP {
-		if destination.Insecure {
-			client = insecureHTTPClient
-		} else if destination.CACertPath != "" {
-			client, err = caCertHTTPClient(destination.CACertPath)
-			if err != nil {
-				return fmt.Errorf("configure Helm destination CA: %w", err)
-			}
-		}
+	base, err := ociTransport(destination)
+	if err != nil {
+		return fmt.Errorf("configure Helm destination CA: %w", err)
 	}
+	// An insecure destination may be a plain-HTTP registry; skipping TLS
+	// verification alone would still speak HTTPS to it.
+	repository.PlainHTTP = usePlainHTTP(ctx, destination, repository.Reference.Registry, base)
 	// Preserve the Helm client's default HTTP retries, including when a
-	// custom TLS transport is used. Copy the client rather than mutating a
-	// shared client used by other transfers.
-	retryingClient := *client
-	retryingClient.Transport = orasretry.NewTransport(client.Transport)
-	authorizer := &auth.Client{Client: &retryingClient, Cache: auth.NewCache()}
+	// custom TLS transport is used.
+	retryingClient := &http.Client{Transport: orasretry.NewTransport(base)}
+	authorizer := &auth.Client{Client: retryingClient, Cache: auth.NewCache()}
 	if credential != nil {
 		authorizer.Credential = auth.StaticCredential(repository.Reference.Registry, auth.Credential{
 			Username: credential.Username,

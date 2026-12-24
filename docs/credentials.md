@@ -65,7 +65,7 @@ git:
 | Field           | Required  | Description                                             |
 | --------------- | --------- | ------------------------------------------------------- |
 | `name`          | yes       | Unique identifier                                       |
-| `username`      | no        | Git username (for HTTPS auth)                           |
+| `username`      | no        | Git username (for HTTPS auth; SSH user if URL has none) |
 | `password`      | no        | Git password or personal access token (for HTTPS auth)  |
 | `ssh_key_path`  | no        | Absolute path to SSH private key file                   |
 
@@ -81,7 +81,16 @@ Resources can reference credentials explicitly, or the tool resolves them automa
    The same name can therefore be used for image and Helm credentials.
    If the referenced name does not exist for that type, the operation fails with an error.
 
-2. **By hostname**: If no explicit reference is set, the tool extracts the hostname from the endpoint URL and searches for a credential whose `name` matches that hostname.
+2. **By hostname**: If no explicit reference is set, the tool searches for a credential of the resource's type whose `name` matches the endpoint, trying these names in order and using the first that exists:
+
+   1. The endpoint exactly as configured: the registry for images (`ghcr.io`, `registry.example.com:5000`), the registry or repository URL for Helm (`oci://ghcr.io`, `https://charts.example.com/stable`), the repository URL for Git, the URL host (with port) for files.
+   2. The host including its port, taken from a URL with any scheme (`oci://`, `https://`, `http://`, `ssh://`, ...), from an scp-like Git address (`git@github.com:org/repo.git`) or from a host followed by a path (`ghcr.io/org`). Any user name or password in the URL is ignored.
+   3. That hostname without the port, so `registry.example.com:5000` and `ssh://git@git.example.com:2222/org/repo.git` also try `registry.example.com` and `git.example.com`.
+      A credential named with the port is therefore preferred over one named after the bare host.
+   4. For images from Docker Hub (a short reference without a registry, such as `ubuntu` or `bitnami/nginx`, or a registry of `docker.io`, `registry-1.docker.io` or `index.docker.io`): `docker.io`, then `registry-1.docker.io`, then `index.docker.io`.
+
+   A name is never tried twice, and credentials of another type are never used.
+   For example, a `git` credential named `github.com` is used for `https://github.com/org/repo.git` and `git@github.com:org/repo.git`, a `helm` credential named `ghcr.io` for `oci://ghcr.io`, and an `image` credential named `docker.io` for `ubuntu`.
 
 3. **Anonymous access**: If no credential is found by either method, the operation proceeds without authentication.
 
@@ -129,8 +138,8 @@ To authenticate with Azure Repos via HTTPS:
 ### Setup
 
 ```shell
-# Create the auth header env var
-export REPO_AUTH_HEADER=$(echo -n "Authorization: Basic "$(printf ":%s" "$MY_PAT" | base64))
+# Create the auth header env var (tr drops the line breaks base64 adds to long input)
+export REPO_AUTH_HEADER="Authorization: Basic $(printf ':%s' "$MY_PAT" | base64 | tr -d '\n')"
 ```
 
 ### Credential Config
@@ -142,37 +151,54 @@ git:
     password: REPO_AUTH_HEADER    # Name of the env var, NOT the actual header
 ```
 
-Under the hood, the git transporter reads the environment variable specified in `password` and passes it as an HTTP extra header to Git.
+Under the hood, the git transporter reads the environment variable specified in `password` and sends its value as the HTTP `Authorization` header; the leading `Authorization:` is optional.
+If the variable is unset or empty, the resource fails with an error naming the variable.
+A value without an authentication scheme (a bare personal access token) is sent as the basic-auth password instead.
 
 > **Note**: This workaround is only supported for pulling from Azure Repos.
 > See the [Azure DevOps authentication docs](https://learn.microsoft.com/en-us/azure/devops/repos/git/auth-overview) for background.
 
 ## SSH Key Configuration
 
-For Git operations over SSH, you need a valid SSH configuration.
-This includes:
+Git over SSH uses the built-in Go SSH client of go-git, not the `ssh` binary, so most of your OpenSSH setup does not apply.
+You need:
 
-- An SSH private key file
-- A `known_hosts` file (to avoid host verification prompts)
-- Optionally, an SSH config file mapping hosts to keys
+- An SSH private key file, referenced by `ssh_key_path` in the `git` credential used for the repository.
+  The key must not be protected by a passphrase.
+  With `ssh_key_path`, the SSH user is always `git`, whatever user the repository URL names.
+- A `known_hosts` file that lists every Git host.
+  Host keys are always verified; an unknown host, or no `known_hosts` file at all, fails the connection instead of prompting.
+
+Without an `ssh_key_path` credential, the only fallback is an SSH agent reached through `SSH_AUTH_SOCK`; if that variable is not set, the operation fails.
+
+The SSH login user is taken from the repository URL (`git@github.com:org/repo.git`, `ssh://alice@host/repo.git`).
+If the URL names no user, the credential's `username` is used, else `git`.
 
 ### Directory Structure
 
 ```
 .ssh/
-  config          # SSH config mapping hosts to identity files
-  id_ed25519      # Private key
+  config          # Optional: only HostName and Port are read
+  id_ed25519      # Private key, referenced by ssh_key_path
   known_hosts     # Known host fingerprints
 ```
 
-### SSH Config Example
+```yaml
+git:
+  - name: github-ssh
+    ssh_key_path: /home/airgapper/.ssh/id_ed25519
+```
+
+### What Is Read From the SSH Configuration
+
+- `known_hosts`: `~/.ssh/known_hosts` and `/etc/ssh/ssh_known_hosts`, or instead the files listed in `SSH_KNOWN_HOSTS` (separated by `:`).
+- `~/.ssh/config` and `/etc/ssh/ssh_config`: only `HostName`, and `Port` for a host that also sets `HostName`.
+  `IdentityFile`, `User`, `ProxyJump` and all other options are ignored.
 
 ```
-Host github.com
-    IdentityFile ~/.ssh/id_ed25519
-
-Host gitlab.com
-    IdentityFile ~/.ssh/id_ed25519
+Host git.internal.corp
+    HostName 10.0.0.15
+    Port 2222
 ```
 
 ### Generating known_hosts
@@ -183,17 +209,19 @@ ssh-keyscan github.com gitlab.com >> ~/.ssh/known_hosts
 
 ### Running in a Container
 
-When using the container image, mount your SSH directory:
+The container image runs as the user `airgapper` (UID 10001, home `/home/airgapper`).
+Mount your SSH directory there, make sure UID 10001 can read the files, and point `ssh_key_path` at the mounted key:
 
 ```shell
 docker run --rm \
-  -v $(pwd)/.ssh:/home/nonroot/.ssh:ro \
+  -v $(pwd)/.ssh:/home/airgapper/.ssh:ro \
   -v $(pwd)/configs:/mnt/configs \
+  -v $(pwd)/creds:/mnt/creds \
   ghcr.io/fullstacks-gmbh/airgapper:latest \
-  sync --config /mnt/configs/
+  /airgapper sync --config /mnt/configs/ --credentials /mnt/creds/
 ```
 
-In Kubernetes, create a Secret containing the SSH key and known_hosts, and mount it into the pod.
+In Kubernetes, create a Secret containing the SSH key and `known_hosts`, mount it at `/home/airgapper/.ssh`, and set `ssh_key_path` to the mounted key.
 
 ## Multiple Credential Files
 
@@ -233,7 +261,8 @@ All files are loaded and their credential lists are merged.
 
 `file` resources (including the `generic` alias) resolve credentials exclusively
 from the `file` section. Use `source_credentials_ref` / `target_credentials_ref`
-or name an entry after the URL host (including a port if present). Username and
+or name an entry after the URL host (including a port if present; the bare
+hostname is tried next, see [Resolution Order](#resolution-order)). Username and
 password are sent as HTTP Basic authentication; an Artifactory access token goes
 in `password`. Do not put credentials in file URLs.
 

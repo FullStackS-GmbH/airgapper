@@ -24,6 +24,7 @@ func newSyncCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Synchronize artifacts from source to destination",
+		Args:  noArgs,
 		RunE:  runSync,
 	}
 	cmd.Flags().String("output", "text", "Result format: text or json (env: AIRGAPPER_OUTPUT)")
@@ -152,10 +153,8 @@ func runSync(cmd *cobra.Command, _ []string) error {
 		for _, result := range results {
 			source := result.Resource.Source.String()
 			dest := result.Resource.Destination.String()
-			for _, group := range [][]domain.VersionResult{result.Synced, result.Skipped, result.Failed} {
-				for _, vr := range group {
-					_, _ = fmt.Fprintln(out, sync.FormatResult(result.Resource.Type, source, dest, vr))
-				}
+			for _, vr := range result.VersionResults() {
+				_, _ = fmt.Fprintln(out, sync.FormatResult(result.Resource.Type, source, dest, vr))
 			}
 		}
 		_, _ = fmt.Fprint(out, sync.FormatSummary(summary))

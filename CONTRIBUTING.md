@@ -81,7 +81,7 @@ internal/
     version.go                # "version" subcommand -- prints build info
 
   config/                     # Configuration loading, validation, type definitions
-    loader.go                 # Discover and merge *.airgapper.yaml files
+    loader.go                 # Discover and merge *.config.airgapper.yaml files
     validate.go               # Schema validation, fail fast on errors
     types.go                  # Typed Go structs mirroring the YAML schema
 

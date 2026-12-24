@@ -189,22 +189,8 @@ func TestEngine_DryRun(t *testing.T) {
 func TestEngine_ScannerFailureFiltering(t *testing.T) {
 	t.Parallel()
 
-	mt := &mockTransporter{
-		typeFn: func() domain.ResourceType { return domain.ResourceTypeImage },
-		syncFn: func(_ context.Context, r domain.Resource, _ domain.SyncOptions) (*domain.SyncResult, error) {
-			var synced []domain.VersionResult
-			for _, v := range r.Versions {
-				synced = append(synced, domain.VersionResult{Version: v, Status: domain.SyncStatusSynced})
-			}
-			return &domain.SyncResult{Resource: r, Synced: synced}, nil
-		},
-		listVersionsFn: func(_ context.Context, _ domain.Endpoint, _ *domain.Credential) ([]string, error) {
-			return nil, nil
-		},
-		existsFn: func(_ context.Context, _ domain.Endpoint, _ string, _ *domain.Credential) (bool, error) {
-			return false, nil
-		},
-	}
+	// Every version is missing at the destination, so each is scanned.
+	mt := writingTransporter(nil)
 
 	ms := &mockScanner{
 		name: "test-scanner",
@@ -252,22 +238,7 @@ func TestEngine_ScannerFailureFiltering(t *testing.T) {
 func TestEngine_ScannerExecutionErrorIsReportedNotDropped(t *testing.T) {
 	t.Parallel()
 
-	mt := &mockTransporter{
-		typeFn: func() domain.ResourceType { return domain.ResourceTypeImage },
-		syncFn: func(_ context.Context, r domain.Resource, _ domain.SyncOptions) (*domain.SyncResult, error) {
-			var synced []domain.VersionResult
-			for _, v := range r.Versions {
-				synced = append(synced, domain.VersionResult{Version: v, Status: domain.SyncStatusSynced})
-			}
-			return &domain.SyncResult{Resource: r, Synced: synced}, nil
-		},
-		listVersionsFn: func(context.Context, domain.Endpoint, *domain.Credential) ([]string, error) {
-			return nil, nil
-		},
-		existsFn: func(context.Context, domain.Endpoint, string, *domain.Credential) (bool, error) {
-			return false, nil
-		},
-	}
+	mt := writingTransporter(nil)
 
 	// The scanner binary cannot be executed at all — distinct from a scan that
 	// runs and fails the artifact.

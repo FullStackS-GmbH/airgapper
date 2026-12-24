@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -173,5 +174,69 @@ func NewRootCmd(version, commit, date string) *cobra.Command {
 	cmd.AddCommand(newVersionCmd(version, commit, date))
 	cmd.AddCommand(newHelmCmd())
 
+	// A mistyped subcommand or a stray argument is a usage error (exit 2), not
+	// a silent success or a general failure.
+	asGroup(cmd)
+	requireNoArgs(cmd)
+
 	return cmd
+}
+
+// asGroup makes cmd, a command that only groups subcommands, reject an unknown
+// subcommand or any other argument with a usage error. Without it cobra prints
+// help and exits 0 for "airgapper helm imagess", so a typo in a pipeline
+// "succeeds". Called without arguments, a group prints its help and succeeds,
+// the same as --help.
+func asGroup(cmd *cobra.Command) *cobra.Command {
+	cmd.Args = groupArgs
+	cmd.RunE = func(c *cobra.Command, _ []string) error { return c.Help() }
+	return cmd
+}
+
+// groupArgs rejects the arguments left over once cobra has resolved the known
+// subcommands. Arguments after "--" are ignored, as cobra itself does for the
+// root command, so "go run ./cmd/airgapper -- --help" still prints help.
+func groupArgs(cmd *cobra.Command, args []string) error {
+	if n := cmd.ArgsLenAtDash(); n >= 0 {
+		args = args[:n]
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("unknown command %q for %q", args[0], cmd.CommandPath())
+	if !cmd.DisableSuggestions {
+		if cmd.SuggestionsMinimumDistance <= 0 {
+			cmd.SuggestionsMinimumDistance = 2
+		}
+		if suggestions := cmd.SuggestionsFor(args[0]); len(suggestions) > 0 {
+			for i, s := range suggestions {
+				suggestions[i] = strconv.Quote(s)
+			}
+			msg += fmt.Sprintf(" (did you mean %s?)", strings.Join(suggestions, " or "))
+		}
+	}
+	return usage(fmt.Errorf("%s; run '%s --help' for usage", msg, cmd.CommandPath()))
+}
+
+// noArgs rejects positional arguments to a command that takes none, so a stray
+// or misplaced argument is a usage error rather than silently ignored.
+func noArgs(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return usage(fmt.Errorf("unexpected argument %q for %q, which takes only flags; run '%s --help' for usage",
+			args[0], cmd.CommandPath(), cmd.CommandPath()))
+	}
+	return nil
+}
+
+// requireNoArgs sets noArgs on every command below cmd that has no
+// subcommands and declares no argument validation of its own.
+func requireNoArgs(cmd *cobra.Command) {
+	for _, c := range cmd.Commands() {
+		switch {
+		case c.HasSubCommands():
+			requireNoArgs(c)
+		case c.Args == nil:
+			c.Args = noArgs
+		}
+	}
 }
